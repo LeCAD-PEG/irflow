@@ -1,0 +1,33 @@
+#!/bin/bash
+# Run an irflow case script on one cluster node.
+#
+#   sbatch --chdir="$PWD" --output=/scratch/users/$USER/irflow_west/logs/%x-%j.out \
+#          cases/west/run_chain.slm cases/west/riptrace_simple1d_raysect.py
+#
+# The case scripts write everything to /scratch; the login node's 4-core quota and the
+# nearly full home filesystem are why nothing heavy runs there.
+#SBATCH --job-name=irflow_west
+#SBATCH --partition=all
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=24G
+#SBATCH --time=01:00:00
+
+set -euo pipefail
+
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
+export OPENBLAS_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
+export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
+
+# ~/.cache and ~/.config are not reliably writable from the compute environment
+export XDG_CACHE_HOME="/scratch/users/$USER/.cache"
+export MPLCONFIGDIR="/scratch/users/$USER/.mplconfig"
+mkdir -p "$XDG_CACHE_HOME" "$MPLCONFIGDIR"
+
+PYTHON=/home/ITER/brankm/work/workpython/bin/python
+
+echo "Host $(hostname), ${SLURM_CPUS_PER_TASK:-?} cores, started $(date)"
+srun "$PYTHON" "$@"
+echo "Finished $(date)"
+# Peak memory afterwards: sacct -j <jobid> --format=JobID,Elapsed,MaxRSS,State
