@@ -1,0 +1,49 @@
+#!/bin/bash
+#SBATCH --job-name=rt_iter_prep
+#SBATCH --partition=all_debug
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=16G
+#SBATCH --time=00:45:00
+#SBATCH --output=%x-%j.out
+#
+# One-off preparation of the ITER ICRH / FWP field-line-tracing inputs:
+#
+#   1. carve the four meshes out of the SMITER study file and write them in metres
+#   2. check the equilibrium of all five shifts against SMARDDA's geoq.log
+#
+#   sbatch --chdir=/home/ITER/brankm/work/irflow/cases/iter_icrh/flt run_prep.slm
+#
+# Writing ~500 MB of ASCII VTK is single-core but takes minutes, so it does not belong
+# on the shared login node either.
+
+set -euo pipefail
+
+RIPTRACE_REPO="${RIPTRACE_REPO:-$HOME/work/riptrace}"
+# Slurm copies the job script into a spool directory, so neither $0 nor SLURM_SUBMIT_DIR
+# (the directory sbatch was called from) locates the case scripts. --chdir does.
+CASE_DIR="${ITER_ICRH_CASE_DIR:-$PWD}"
+if [[ ! -r "$CASE_DIR/iter_icrh_study.py" ]]; then
+    echo "iter_icrh_study.py not in $CASE_DIR -- submit with --chdir=<case dir>" >&2
+    exit 2
+fi
+
+# shellcheck disable=SC1091
+source "$RIPTRACE_REPO/studies/env_sdcc.sh"
+
+USER_NAME="${USER:-$(id -un)}"
+export ITER_ICRH_MESH_DIR="${ITER_ICRH_MESH_DIR:-/scratch/users/$USER_NAME/iter_icrh_flt/meshes}"
+export OMP_NUM_THREADS=1
+
+echo "host    : $(hostname)"
+echo "meshes  : $ITER_ICRH_MESH_DIR"
+echo "started : $(date -Is)"
+
+time python3 -s "$CASE_DIR/extract_smiter_meshes.py" --out "$ITER_ICRH_MESH_DIR" --keep-med
+
+echo "--- equilibrium check ---"
+time python3 -s "$CASE_DIR/verify_equilibrium.py"
+
+echo "finished: $(date -Is)"
+ls -la "$ITER_ICRH_MESH_DIR"

@@ -1,0 +1,38 @@
+#!/bin/bash
+#SBATCH --job-name=rt_iter_vprof
+#SBATCH --partition=all_debug
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=24G
+#SBATCH --time=00:30:00
+#SBATCH --output=/scratch/users/brankm/iter_icrh_flt/logs/%x-%j.out
+#
+# Check smardda_q_profiles.py against the profiles the SMARDDA results carry, for one
+# shift and both components. Single core, but it streams 175-440 MB files.
+#
+#   sbatch --chdir=<case dir> run_verify_profiles.slm 10
+
+set -euo pipefail
+
+SHIFT="${1:?usage: run_verify_profiles.slm <0|4|6|8|10>}"
+
+RIPTRACE_REPO="${RIPTRACE_REPO:-$HOME/work/riptrace}"
+CASE_DIR="${ITER_ICRH_CASE_DIR:-$PWD}"
+if [[ ! -r "$CASE_DIR/iter_icrh_study.py" ]]; then
+    echo "iter_icrh_study.py not in $CASE_DIR -- submit with --chdir=<case dir>" >&2
+    exit 2
+fi
+
+# shellcheck disable=SC1091
+source "$RIPTRACE_REPO/studies/env_sdcc.sh"
+export OMP_NUM_THREADS=1
+export MPLBACKEND=Agg
+
+STATUS=0
+for COMPONENT in icrh_antenna fwp8_18; do
+    echo "################ $COMPONENT shift ${SHIFT} cm"
+    python3 -s "$CASE_DIR/verify_q_profiles.py" \
+        --component "$COMPONENT" --shift "$SHIFT" || STATUS=1
+done
+exit "$STATUS"

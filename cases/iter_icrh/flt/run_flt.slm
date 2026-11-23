@@ -1,0 +1,71 @@
+#!/bin/bash
+#SBATCH --job-name=rt_iter_icrh
+#SBATCH --partition=all
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=28
+#SBATCH --mem=110G
+#SBATCH --time=08:00:00
+#SBATCH --output=/scratch/users/brankm/iter_icrh_flt/logs/%x-%j.out
+#
+# One ITER ICRH / FWP field-line-tracing case.
+#
+#   sbatch --job-name=rt_fwp_4cm \
+#          --chdir=/home/ITER/brankm/work/irflow/cases/iter_icrh/flt \
+#          run_flt.slm fwp8_18 4
+#   sbatch ... run_flt.slm icrh_antenna 10
+#
+# Arguments: <fwp8_18|icrh_antenna> <0|4|6|8|10|all>
+#
+# Work and output go to /scratch: the target meshes are up to 2.3 M triangles and the
+# per-cell maps are hundreds of MB, none of which belongs in the repository or in /home.
+
+set -euo pipefail
+
+COMPONENT="${1:?usage: run_flt.slm <fwp8_18|icrh_antenna> <0|4|6|8|10|all>}"
+SHIFT="${2:?usage: run_flt.slm <fwp8_18|icrh_antenna> <0|4|6|8|10|all>}"
+
+RIPTRACE_REPO="${RIPTRACE_REPO:-$HOME/work/riptrace}"
+# Slurm copies the job script into a spool directory, so neither $0 nor SLURM_SUBMIT_DIR
+# (the directory sbatch was called from) locates the case scripts. --chdir does.
+CASE_DIR="${ITER_ICRH_CASE_DIR:-$PWD}"
+if [[ ! -r "$CASE_DIR/iter_icrh_study.py" ]]; then
+    echo "iter_icrh_study.py not in $CASE_DIR -- submit with --chdir=<case dir>" >&2
+    exit 2
+fi
+
+# shellcheck disable=SC1091
+source "$RIPTRACE_REPO/studies/env_sdcc.sh"
+
+# The KD-tree build recurses to depth 48; the default 8 MB stack overflows.
+ulimit -s unlimited
+
+export RIPTRACE_BACKEND=mpi
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-28}"
+
+USER_NAME="${USER:-$(id -un)}"
+export ITER_ICRH_MESH_DIR="${ITER_ICRH_MESH_DIR:-/scratch/users/$USER_NAME/iter_icrh_flt/meshes}"
+# ITER_ICRH_TAG separates runs of the same case that differ only in the termination /
+# wetted model, so they do not overwrite each other.
+export RIPTRACE_OUT_DIR="/scratch/users/$USER_NAME/iter_icrh_flt/out/${COMPONENT}_shift${SHIFT}cm${ITER_ICRH_TAG:+_$ITER_ICRH_TAG}"
+mkdir -p "$RIPTRACE_OUT_DIR"
+
+echo "host      : $(hostname)"
+echo "component : $COMPONENT"
+echo "shift     : $SHIFT cm"
+echo "threads   : $OMP_NUM_THREADS"
+echo "numerics  : termination=${ITER_ICRH_TERMINATION:-default} wetted=${ITER_ICRH_WETTED:-default} max_points=${ITER_ICRH_MAX_POINTS:-default} max_length=${ITER_ICRH_MAX_LENGTH:-default} self_skip=${ITER_ICRH_SELF_SKIP:-default} h_max=${ITER_ICRH_H_MAX:-default} tol=${ITER_ICRH_TOLERANCE:-default}"
+echo "meshes    : $ITER_ICRH_MESH_DIR"
+echo "out dir   : $RIPTRACE_OUT_DIR"
+echo "started   : $(date -Is)"
+
+case "$COMPONENT" in
+    fwp8_18)      SCRIPT=riptrace_fwp8_18.py ;;
+    icrh_antenna) SCRIPT=riptrace_icrh_antenna.py ;;
+    *) echo "unknown component $COMPONENT" >&2; exit 2 ;;
+esac
+
+time python3 -s "$CASE_DIR/$SCRIPT" --shift "$SHIFT"
+
+echo "finished  : $(date -Is)"
+ls -la "$RIPTRACE_OUT_DIR"

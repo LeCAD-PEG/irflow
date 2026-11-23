@@ -1,0 +1,69 @@
+#!/bin/bash
+#SBATCH --job-name=rt_iter_smoke
+#SBATCH --partition=all_debug
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=28
+#SBATCH --mem=110G
+#SBATCH --time=00:55:00
+#SBATCH --output=%x-%j.out
+#
+# Cut-down smoke test of one ITER ICRH / FWP case: every RIPTRACE_TARGET_STRIDE'th
+# target triangle against the *full* shadow mesh. It checks that the case builds, the
+# equilibrium loads, tracing completes and dr_sep / angle / connection length come out
+# populated and in range -- it is never a result.
+#
+#   sbatch --chdir=<case dir> run_smoke.slm fwp8_18 10 120
+#   sbatch --chdir=<case dir> run_smoke.slm icrh_antenna 10 48
+#
+# Arguments: <fwp8_18|icrh_antenna> <0|4|6|8|10> [stride]
+# Optional environment: ITER_ICRH_MAX_POINTS, ITER_ICRH_MAX_LENGTH, ITER_ICRH_SELF_SKIP,
+# ITER_ICRH_H_MAX -- the integrator caps, to measure how much truncation costs.
+
+set -euo pipefail
+
+COMPONENT="${1:?usage: run_smoke.slm <fwp8_18|icrh_antenna> <0|4|6|8|10> [stride]}"
+SHIFT="${2:?usage: run_smoke.slm <fwp8_18|icrh_antenna> <0|4|6|8|10> [stride]}"
+STRIDE="${3:-120}"
+
+RIPTRACE_REPO="${RIPTRACE_REPO:-$HOME/work/riptrace}"
+CASE_DIR="${ITER_ICRH_CASE_DIR:-$PWD}"
+if [[ ! -r "$CASE_DIR/iter_icrh_study.py" ]]; then
+    echo "iter_icrh_study.py not in $CASE_DIR -- submit with --chdir=<case dir>" >&2
+    exit 2
+fi
+
+# shellcheck disable=SC1091
+source "$RIPTRACE_REPO/studies/env_sdcc.sh"
+
+# The KD-tree build recurses to depth 48; the default 8 MB stack overflows.
+ulimit -s unlimited
+
+export RIPTRACE_BACKEND=mpi
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-28}"
+export RIPTRACE_TARGET_STRIDE="$STRIDE"
+
+USER_NAME="${USER:-$(id -un)}"
+export ITER_ICRH_MESH_DIR="${ITER_ICRH_MESH_DIR:-/scratch/users/$USER_NAME/iter_icrh_flt/meshes}"
+export RIPTRACE_OUT_DIR="/scratch/users/$USER_NAME/iter_icrh_flt/smoke/${COMPONENT}_shift${SHIFT}cm_stride${STRIDE}_${SLURM_JOB_ID:-local}"
+mkdir -p "$RIPTRACE_OUT_DIR"
+
+echo "host      : $(hostname)"
+echo "component : $COMPONENT"
+echo "shift     : $SHIFT cm"
+echo "stride    : $STRIDE"
+echo "threads   : $OMP_NUM_THREADS"
+echo "numerics  : termination=${ITER_ICRH_TERMINATION:-default} wetted=${ITER_ICRH_WETTED:-default} max_points=${ITER_ICRH_MAX_POINTS:-default} max_length=${ITER_ICRH_MAX_LENGTH:-default} self_skip=${ITER_ICRH_SELF_SKIP:-default} h_max=${ITER_ICRH_H_MAX:-default} tol=${ITER_ICRH_TOLERANCE:-default}"
+echo "out dir   : $RIPTRACE_OUT_DIR"
+echo "started   : $(date -Is)"
+
+case "$COMPONENT" in
+    fwp8_18)      SCRIPT=riptrace_fwp8_18.py ;;
+    icrh_antenna) SCRIPT=riptrace_icrh_antenna.py ;;
+    *) echo "unknown component $COMPONENT" >&2; exit 2 ;;
+esac
+
+/usr/bin/time -v python3 -s "$CASE_DIR/$SCRIPT" --shift "$SHIFT"
+
+echo "finished  : $(date -Is)"
+ls -la "$RIPTRACE_OUT_DIR"

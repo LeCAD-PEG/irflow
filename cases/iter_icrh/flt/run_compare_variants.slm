@@ -1,0 +1,50 @@
+#!/bin/bash
+#SBATCH --job-name=rt_iter_variants
+#SBATCH --partition=all_debug
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=64G
+#SBATCH --time=00:45:00
+#SBATCH --output=/scratch/users/brankm/iter_icrh_flt/logs/%x-%j.out
+#
+# Compare the self-shadowing variants of one component cell by cell.
+#
+#   sbatch --chdir=<case dir> run_compare_variants.slm <component> <shift> \
+#          original=<vtk> selfskip=<vtk> rebuilt=<vtk>
+#
+# Single core, but it holds the SMARDDA result (up to 440 MB of ASCII VTK) and the cell
+# arrays of every run at once, hence the memory request.
+
+set -euo pipefail
+
+COMPONENT="${1:?usage: run_compare_variants.slm <component> <shift> LABEL=<vtk> ...}"
+SHIFT="${2:?usage: run_compare_variants.slm <component> <shift> LABEL=<vtk> ...}"
+shift 2
+
+RIPTRACE_REPO="${RIPTRACE_REPO:-$HOME/work/riptrace}"
+CASE_DIR="${ITER_ICRH_CASE_DIR:-$PWD}"
+if [[ ! -r "$CASE_DIR/iter_icrh_study.py" ]]; then
+    echo "iter_icrh_study.py not in $CASE_DIR -- submit with --chdir=<case dir>" >&2
+    exit 2
+fi
+
+# shellcheck disable=SC1091
+source "$RIPTRACE_REPO/studies/env_sdcc.sh"
+export OMP_NUM_THREADS=1
+export MPLBACKEND=Agg
+
+RUN_ARGS=()
+for item in "$@"; do
+    RUN_ARGS+=(--run "$item")
+done
+
+echo "host      : $(hostname -f)"
+echo "component : $COMPONENT   shift: ${SHIFT} cm"
+echo "runs      : $*"
+echo "started   : $(date --iso-8601=seconds)"
+
+/usr/bin/time -v python3 -s "$CASE_DIR/compare_shadow_variants.py" \
+    --component "$COMPONENT" --shift "$SHIFT" "${RUN_ARGS[@]}"
+
+echo "finished  : $(date --iso-8601=seconds)"

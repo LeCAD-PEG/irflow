@@ -1,0 +1,41 @@
+#!/bin/bash
+#SBATCH --job-name=rt_mkshadow
+#SBATCH --partition=all
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=32G
+#SBATCH --time=01:30:00
+#SBATCH --output=/scratch/users/brankm/iter_icrh_flt/logs/%x-%j.out
+#
+# Rebuild the FWP8_18 shadow mesh with the target's own triangles (make_fwp_shadow.py).
+# Not login-node work: 2.17 M point-to-surface distances against 584 262 triangles.
+#
+#   sbatch --chdir=/home/ITER/brankm/work/irflow/cases/iter_icrh/flt \
+#          run_make_shadow.slm [--dry-run]
+
+set -euo pipefail
+
+RIPTRACE_REPO="${RIPTRACE_REPO:-$HOME/work/riptrace}"
+CASE_DIR="${ITER_ICRH_CASE_DIR:-$PWD}"
+if [[ ! -r "$CASE_DIR/make_fwp_shadow.py" ]]; then
+    echo "make_fwp_shadow.py not in $CASE_DIR -- submit with --chdir=<case dir>" >&2
+    exit 2
+fi
+
+# shellcheck disable=SC1091
+source "$RIPTRACE_REPO/studies/env_sdcc.sh"
+
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-8}"
+USER_NAME="${USER:-$(id -un)}"
+export ITER_ICRH_MESH_DIR="${ITER_ICRH_MESH_DIR:-/scratch/users/$USER_NAME/iter_icrh_flt/meshes}"
+
+echo "host    : $(hostname)"
+echo "meshes  : $ITER_ICRH_MESH_DIR"
+echo "started : $(date -Is)"
+
+time python3 -s "$CASE_DIR/make_fwp_shadow.py" \
+    --mesh-dir "$ITER_ICRH_MESH_DIR" \
+    --workers "${SLURM_CPUS_PER_TASK:-8}" "$@"
+
+echo "finished: $(date -Is)"

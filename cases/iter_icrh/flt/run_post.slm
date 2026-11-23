@@ -1,0 +1,51 @@
+#!/bin/bash
+#SBATCH --job-name=rt_iter_post
+#SBATCH --partition=all_debug
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=48G
+#SBATCH --time=00:50:00
+#SBATCH --output=/scratch/users/brankm/iter_icrh_flt/logs/%x-%j.out
+#
+# Post-process one riptrace FLT result: apply the study's ELM / inter-ELM profiles and
+# compare the result with the SMARDDA case it reproduces.
+#
+#   sbatch --chdir=<case dir> run_post.slm <result.vtk> <component> <shift>
+#
+# Single core, but it streams the result (up to ~1.3 GB of ASCII VTK for FWP8_18) and the
+# SMARDDA reference (up to 440 MB), so it is not login-node work.
+
+set -euo pipefail
+
+RESULT="${1:?usage: run_post.slm <result.vtk> <fwp8_18|icrh_antenna> <shift>}"
+COMPONENT="${2:?usage: run_post.slm <result.vtk> <fwp8_18|icrh_antenna> <shift>}"
+SHIFT="${3:?usage: run_post.slm <result.vtk> <fwp8_18|icrh_antenna> <shift>}"
+
+RIPTRACE_REPO="${RIPTRACE_REPO:-$HOME/work/riptrace}"
+CASE_DIR="${ITER_ICRH_CASE_DIR:-$PWD}"
+if [[ ! -r "$CASE_DIR/iter_icrh_study.py" ]]; then
+    echo "iter_icrh_study.py not in $CASE_DIR -- submit with --chdir=<case dir>" >&2
+    exit 2
+fi
+
+# shellcheck disable=SC1091
+source "$RIPTRACE_REPO/studies/env_sdcc.sh"
+export OMP_NUM_THREADS=1
+export MPLBACKEND=Agg
+
+Q_FILE="${RESULT%.vtk}_q.vtk"
+
+echo "result    : $RESULT"
+echo "component : $COMPONENT"
+echo "shift     : $SHIFT cm"
+echo "q file    : $Q_FILE"
+echo "started   : $(date -Is)"
+
+time python3 -s "$CASE_DIR/smardda_q_profiles.py" "$RESULT" --shift "$SHIFT" --out "$Q_FILE"
+
+echo "--- comparison with SMARDDA ---"
+time python3 -s "$CASE_DIR/compare_to_smardda.py" \
+    --component "$COMPONENT" --shift "$SHIFT" --riptrace "$Q_FILE"
+
+echo "finished  : $(date -Is)"

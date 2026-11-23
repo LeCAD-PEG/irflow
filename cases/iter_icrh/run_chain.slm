@@ -1,0 +1,35 @@
+#!/bin/bash
+# Run an irflow ITER ICRH case script on one cluster node.
+#
+#   sbatch --chdir=/home/ITER/brankm/work/irflow/cases/iter_icrh \
+#          --output=/scratch/users/$USER/irflow_iter_icrh/logs/%x-%j.out \
+#          run_chain.slm smardda_simple1d_raysect.py --shift 10 --optical full --processes 4
+#
+# The case scripts write everything to /scratch; the login node's 4-core quota and the nearly
+# full home filesystem are why nothing heavy runs there. Pass --processes equal to
+# --cpus-per-task below, otherwise raysect uses all cores of the node.
+#SBATCH --job-name=irflow_iter_icrh
+#SBATCH --partition=all
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=24G
+#SBATCH --time=01:00:00
+
+set -euo pipefail
+
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
+export OPENBLAS_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
+export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
+
+# ~/.cache and ~/.config are not reliably writable from the compute environment
+export XDG_CACHE_HOME="/scratch/users/$USER/.cache"
+export MPLCONFIGDIR="/scratch/users/$USER/.mplconfig"
+mkdir -p "$XDG_CACHE_HOME" "$MPLCONFIGDIR"
+
+PYTHON=/home/ITER/brankm/work/workpython/bin/python
+
+echo "Host $(hostname), ${SLURM_CPUS_PER_TASK:-?} cores, started $(date)"
+srun "$PYTHON" "$@"
+echo "Finished $(date)"
+# Peak memory afterwards: sacct -j <jobid> --format=JobID,Elapsed,MaxRSS,State

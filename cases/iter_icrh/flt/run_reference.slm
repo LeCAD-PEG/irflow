@@ -1,0 +1,36 @@
+#!/bin/bash
+#SBATCH --job-name=rt_iter_ref
+#SBATCH --partition=all_debug
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=24G
+#SBATCH --time=00:45:00
+#SBATCH --output=%x-%j.out
+#
+# Reduce the SMARDDA results of one shift to the reference numbers (peak q_perp, power,
+# wetted area, drsep and lenpath distributions). Each result file is 175-440 MB of ASCII
+# VTK, so this is a single-core job, not login-node work.
+#
+#   sbatch --chdir=<case dir> run_reference.slm 10
+
+set -euo pipefail
+
+SHIFT="${1:?usage: run_reference.slm <0|4|6|8|10>}"
+
+RIPTRACE_REPO="${RIPTRACE_REPO:-$HOME/work/riptrace}"
+CASE_DIR="${ITER_ICRH_CASE_DIR:-$PWD}"
+if [[ ! -r "$CASE_DIR/iter_icrh_study.py" ]]; then
+    echo "iter_icrh_study.py not in $CASE_DIR -- submit with --chdir=<case dir>" >&2
+    exit 2
+fi
+
+# shellcheck disable=SC1091
+source "$RIPTRACE_REPO/studies/env_sdcc.sh"
+export OMP_NUM_THREADS=1
+
+for COMPONENT in fwp8_18 icrh_antenna; do
+    echo "################ $COMPONENT shift ${SHIFT} cm"
+    time python3 -s "$CASE_DIR/smardda_reference.py" \
+        --component "$COMPONENT" --shift "$SHIFT"
+done
