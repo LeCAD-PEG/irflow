@@ -33,6 +33,32 @@ def test_temperature_round_trip(tmp_path: Path, temperature_field: TemperatureFi
     np.testing.assert_array_equal(loaded.mesh.triangles, temperature_field.mesh.triangles)
 
 
+def test_cell_temperature_round_trip(
+    tmp_path: Path, temperature_field: TemperatureField
+) -> None:
+    # Without per-triangle values nothing is written and the field comes back with None,
+    # which keeps files of earlier irflow versions readable.
+    [node_path] = irflow.io.save(temperature_field, tmp_path / "nodes", ["vtk"])
+    first_file = tmp_path / "nodes" / "temperature" / "temperature_0000.vtp"
+    assert irflow.io.load_temperature(node_path).cell_temperature is None
+    assert "cell_temperature" not in pv.read(first_file).cell_data
+
+    cell_temperature = np.array([[301.0, 302.0], [311.0, 322.0]])
+    field = TemperatureField(
+        mesh=temperature_field.mesh,
+        times=temperature_field.times,
+        temperature=temperature_field.temperature,
+        cell_temperature=cell_temperature,
+    )
+
+    [path] = irflow.io.save(field, tmp_path / "cells", ["vtk"])
+    loaded = irflow.io.load_temperature(path)
+
+    np.testing.assert_allclose(loaded.temperature, field.temperature)
+    assert loaded.cell_temperature is not None
+    np.testing.assert_allclose(loaded.cell_temperature, cell_temperature)
+
+
 def test_images_round_trip(tmp_path: Path, camera_images: CameraImages) -> None:
     [path] = irflow.io.save(camera_images, tmp_path, ["vtk"])
     assert path == tmp_path / "images.pvd"

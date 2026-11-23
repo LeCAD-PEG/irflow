@@ -1,8 +1,9 @@
 """Optical model backend for raysect: a calibrated IR camera looking at the hot surface.
 
 The thermal model surface becomes a raysect ``Mesh`` whose material emits at the local surface
-temperature (interpolated from the node temperatures inside each triangle) and reflects what
-it sees, see :mod:`irflow.backends.optical.raysect_materials`. Further machine components can
+temperature (by default interpolated from the node temperatures inside each triangle; with
+``temperature_source`` "cell", one temperature per triangle) and reflects what it sees, see
+:mod:`irflow.backends.optical.raysect_materials`. Further machine components can
 be added with the ``scene`` config; they occlude, emit (at a constant temperature) and reflect.
 Rays that leave the scene contribute nothing (cold, black surroundings). Cameras are described
 in :mod:`irflow.backends.optical.raysect_cameras`.
@@ -33,6 +34,7 @@ from irflow.backends.optical.planck import apparent_temperature
 from irflow.backends.optical.raysect_cameras import check_camera, make_camera
 from irflow.backends.optical.raysect_materials import (
     MATERIAL_LIBRARY,
+    CellTemperature,
     ConstantTemperature,
     NodeTemperature,
     band_normal_emissivity,
@@ -43,17 +45,25 @@ from irflow.config import check_config
 from irflow.data import CameraImages, SurfaceMesh, TemperatureField
 from irflow.io.vtk import read_triangle_mesh
 
+#: Where the optical model takes the surface temperature from, see ``temperature_source``
+TEMPERATURE_SOURCES = ("node", "cell")
 
-def non_degenerate_triangles(mesh: SurfaceMesh) -> np.ndarray:
-    """Triangles of ``mesh`` with non-zero area, as raysect sees them (float32 coordinates).
 
-    Raysect would otherwise drop degenerate triangles itself and renumber the rest, so that its
-    triangle indices would no longer match ours. Dropping them changes nothing: they have no
-    area and cannot be hit.
+def non_degenerate_cells(mesh: SurfaceMesh) -> np.ndarray:
+    """Indices of the triangles of ``mesh`` with non-zero area, as raysect sees them.
+
+    Raysect works in float32 coordinates and would drop degenerate triangles itself and
+    renumber the rest, so that its triangle indices would no longer match ours. Dropping them
+    here instead changes nothing: they have no area and cannot be hit.
     """
     corners = mesh.nodes.astype(np.float32).astype(float)[mesh.triangles]
     normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
-    return mesh.triangles[np.linalg.norm(normals, axis=1) > 0.0]
+    return np.flatnonzero(np.linalg.norm(normals, axis=1) > 0.0)
+
+
+def non_degenerate_triangles(mesh: SurfaceMesh) -> np.ndarray:
+    """Triangles of ``mesh`` with non-zero area, in the order raysect numbers them."""
+    return mesh.triangles[non_degenerate_cells(mesh)]
 
 
 def add_mesh(world: World, mesh: SurfaceMesh, triangles: np.ndarray, material: Material) -> None:
@@ -101,6 +111,12 @@ class BackendRaysect(OpticalModelBackend):
       gives a relative noise of about 1 / sqrt(p x pixel_samples) in its reflection.
     - ``spectral_bins``: wavelength bins over the band (default 20)
     - ``processes``: CPU processes for raysect (default None: all CPUs; 1: no subprocesses)
+    - ``temperature_source``: where the surface temperature of a hit point comes from.
+      "node" (default) interpolates the thermal model's node temperatures linearly inside each
+      triangle. "cell" uses one temperature per triangle (flat emission), which needs a thermal
+      model that reports per-triangle values (``TemperatureField.cell_temperature``, so far only
+      ``simple1d``). Node values are an area-weighted average over the surrounding triangles and
+      smooth a peak that covers few triangles; "cell" keeps the thermal model's own peak.
     """
 
     def __init__(
@@ -116,8 +132,10 @@ class BackendRaysect(OpticalModelBackend):
         pixel_samples: int = 10,
         spectral_bins: int = 20,
         processes: int | None = None,
+        temperature_source: str = "node",
     ) -> None:
         self.camera = camera
+        self.temperature_source = str(temperature_source)
         if len(wavelength_range) != 2:
             raise ValueError(f"wavelength_range must be (min, max) [nm], got {wavelength_range}")
         self.wavelength_range = (float(wavelength_range[0]), float(wavelength_range[1]))
@@ -159,6 +177,11 @@ class BackendRaysect(OpticalModelBackend):
             raise ValueError("pixel_samples and spectral_bins must be at least 1")
         if self.processes is not None and self.processes < 1:
             raise ValueError(f"processes must be None or at least 1, got {self.processes}")
+        if self.temperature_source not in TEMPERATURE_SOURCES:
+            raise ValueError(
+                f"temperature_source must be one of {TEMPERATURE_SOURCES}, "
+                f"got {self.temperature_source!r}"
+            )
 
     def check_material_name(self, name: str, where: str) -> None:
         if name not in self.materials:
@@ -178,14 +201,40 @@ class BackendRaysect(OpticalModelBackend):
         if not (np.isfinite(temperature) and temperature > 0.0):
             raise ValueError(f"{where}: temperature must be finite and above 0 K")
 
+    def surface_values(self, temperature: TemperatureField) -> np.ndarray:
+        """The temperatures [K] the surface emits with, one row per time.
+
+        With ``temperature_source`` "node" these are the node values, with "cell" the
+        per-triangle values of the non-degenerate triangles, in raysect's triangle order.
+        """
+        if self.temperature_source == "node":
+            return temperature.temperature
+        if temperature.cell_temperature is None:
+            raise ValueError(
+                "Raysect: temperature_source='cell' needs a thermal model that reports a "
+                "temperature per triangle (TemperatureField.cell_temperature), but the "
+                "temperature field has none. Use the 'simple1d' thermal model, or leave "
+                "temperature_source at its default 'node'."
+            )
+        return temperature.cell_temperature[:, non_degenerate_cells(temperature.mesh)]
+
+    def temperature_source_for(
+        self, temperature: TemperatureField, triangles: np.ndarray
+    ) -> NodeTemperature | CellTemperature:
+        """The material's temperature source for the chosen ``temperature_source``."""
+        if self.temperature_source == "node":
+            return NodeTemperature(triangles)
+        return CellTemperature()
+
     def run(self, step_dir: Path, temperature: TemperatureField) -> None:
         """Render one camera image per time of ``temperature``."""
-        if not np.all(np.isfinite(temperature.temperature)) or temperature.temperature.min() <= 0:
+        values = self.surface_values(temperature)
+        if not np.all(np.isfinite(values)) or values.min() <= 0:
             raise ValueError("Raysect: surface temperatures must be finite and above 0 K")
 
         world = World()
         triangles = non_degenerate_triangles(temperature.mesh)
-        surface_temperature = NodeTemperature(triangles)
+        surface_temperature = self.temperature_source_for(temperature, triangles)
         material = make_material(self.materials[self.surface_material], surface_temperature)
         add_mesh(world, temperature.mesh, triangles, material)
 
@@ -204,7 +253,7 @@ class BackendRaysect(OpticalModelBackend):
         radiance = []
         for index, time in enumerate(temperature.times):
             print(f"Raysect: rendering image {index + 1}/{len(temperature.times)} (t = {time} s)")
-            surface_temperature.values = temperature.temperature[index]
+            surface_temperature.values = values[index]
             radiance.append(self.render(camera, pipeline))
 
         # The same spectral bins as the rendering, so that a grey body at T gives back T

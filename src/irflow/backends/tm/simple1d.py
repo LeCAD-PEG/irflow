@@ -12,7 +12,9 @@ neglected, so this is a fast estimate, not a replacement for a 3D model (OpenFOA
   slabs together, one right-hand side per slab.
 
 The surface temperature per triangle is turned into node values by area-weighted averaging
-over the triangles that share each node.
+over the triangles that share each node. Both are reported: the node values as
+``TemperatureField.temperature`` and the unsmoothed per-triangle values as
+``TemperatureField.cell_temperature``.
 """
 
 from __future__ import annotations
@@ -370,7 +372,14 @@ class BackendSimple1D(ThermalModelBackend):
         node_temperature = cell_to_node_average(
             mesh, surface_temperature, unused_value=self.unused_node_temperature
         )
-        self.result = TemperatureField(mesh=mesh, times=times, temperature=node_temperature)
+        # The per-triangle values are the solution itself; the node values average them and so
+        # smooth a narrow peak. Both are handed on, see TemperatureField.
+        self.result = TemperatureField(
+            mesh=mesh,
+            times=times,
+            temperature=node_temperature,
+            cell_temperature=surface_temperature,
+        )
 
     def solve_transient(self, heat_flux: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Times (Nt,) and front surface temperature per slab (Nt, M), including t = 0."""

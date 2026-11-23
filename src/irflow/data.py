@@ -71,11 +71,18 @@ class TemperatureField:
     """Temperature at the nodes of the plasma-facing surface [K]: output of the thermal model.
 
     There is one row per time. A steady-state result has a single time.
+
+    ``cell_temperature`` is optional: a backend that solves per triangle rather than per node
+    (``simple1d``) can report its per-triangle values here, besides the node values it has to
+    provide. Node values are an area-weighted average over the surrounding triangles and
+    therefore smooth a narrow peak; the per-triangle values are the unsmoothed result. Backends
+    that solve on nodes (OpenFOAM, ElmerFEM) leave it ``None``.
     """
 
     mesh: SurfaceMesh
     times: np.ndarray  # (Nt,) [s]
-    temperature: np.ndarray  # (Nt, N) [K]
+    temperature: np.ndarray  # (Nt, N) [K], at the mesh nodes
+    cell_temperature: np.ndarray | None = None  # (Nt, M) [K], per triangle, optional
 
     def __post_init__(self) -> None:
         self.times = np.atleast_1d(np.asarray(self.times, dtype=float))
@@ -89,6 +96,15 @@ class TemperatureField:
                 f"temperature must have shape {expected} (times, nodes), "
                 f"got {self.temperature.shape}"
             )
+
+        if self.cell_temperature is not None:
+            self.cell_temperature = np.asarray(self.cell_temperature, dtype=float)
+            expected_cells = (len(self.times), self.mesh.n_cells)
+            if self.cell_temperature.shape != expected_cells:
+                raise ValueError(
+                    f"cell_temperature must have shape {expected_cells} (times, triangles), "
+                    f"got {self.cell_temperature.shape}"
+                )
 
 
 @dataclass

@@ -2,7 +2,8 @@
 
 Every material is opaque and two-sided (both faces of a triangle emit and reflect). It emits
 at the local surface temperature, which comes from a temperature source shared by all material
-types: :class:`NodeTemperature` (thermal model result, interpolated inside each triangle) or
+types: :class:`NodeTemperature` (thermal model result, interpolated inside each triangle),
+:class:`CellTemperature` (thermal model result, one value per triangle) or
 :class:`ConstantTemperature` (machine components of the ``scene``).
 
 Material specs (config dicts, by ``type``):
@@ -11,9 +12,17 @@ Material specs (config dicts, by ``type``):
   raysect's tungsten optical constants n, k (Rakic et al. 1998, room temperature, 0.2-12.4 um);
   emissivity 1 - R for the same wavelength and angle (Kirchhoff). A rough-surface option
   (microfacets) could be added later.
-- ``{"type": "grey", "emissivity": e, "reflection": "diffuse" | "specular" | "none"}``: grey
-  body. Reflectivity 1 - e, Lambertian (``diffuse``) or mirror-like (``specular``); ``none``
-  ignores reflection (emission only, the reflectivity is lost).
+- ``{"type": "grey", "emissivity": e, "reflection": "diffuse" | "specular" |
+  "rough_specular" | "none", "lobe_fwhm": f}``: grey body. Reflectivity 1 - e, Lambertian
+  (``diffuse``), mirror-like (``specular``), a narrow lobe about the mirror direction
+  (``rough_specular``, width ``lobe_fwhm`` in degrees, default
+  :data:`DEFAULT_LOBE_FWHM`); ``none`` ignores reflection (emission only, the reflectivity
+  is lost).
+
+``rough_specular`` is the model for a real polished-but-not-optical plasma-facing surface:
+measured BRDFs of tungsten are a sharp peak at the mirror direction with a full width at half
+maximum of roughly 5-10 degrees, widening with roughness, rather than either a perfect mirror
+or a Lambertian scatterer.
 
 Kirchhoff's law (emissivity = 1 - reflectivity for an opaque body) makes emission and
 reflection consistent: inside a closed isothermal enclosure every material looks like a black
@@ -21,6 +30,8 @@ body. Constructions:
 
 - specular (tungsten, grey specular): :class:`SpecularSurface`, one Python material that
   traces the mirror ray and adds R x reflected + (1 - R) x Planck, with the same R array.
+- grey rough specular: :class:`RoughSpecularSurface`, the same with the reflected ray
+  scattered into the lobe.
 - grey diffuse: raysect's ``Lambert(1 - e)`` plus a :class:`GreyEmitter` of emissivity e,
   summed with raysect's ``Add`` material.
 - grey none: a :class:`GreyEmitter` alone.
@@ -36,7 +47,8 @@ from typing import Any, Union
 
 import numpy as np
 import raysect.optical.library.metal
-from raysect.core import AffineMatrix3D, Intersection, Normal3D, Point3D, Primitive
+from raysect.core import AffineMatrix3D, Intersection, Normal3D, Point3D, Primitive, Vector3D
+from raysect.core.math.random import uniform
 from raysect.optical import ConstantSF, InterpolatedSF, Ray, Spectrum, World
 from raysect.optical.material import Add, Lambert, Material, NullVolume
 
@@ -49,9 +61,16 @@ MATERIAL_LIBRARY: dict[str, dict[str, Any]] = {"tungsten": {"type": "tungsten"}}
 # Config keys per material type: (required, optional), besides "type"
 MATERIAL_KEYS: dict[str, tuple[list[str], list[str]]] = {
     "tungsten": ([], []),
-    "grey": (["emissivity", "reflection"], []),
+    "grey": (["emissivity", "reflection"], ["lobe_fwhm"]),
 }
-REFLECTION_TYPES = ("diffuse", "specular", "none")
+REFLECTION_TYPES = ("diffuse", "specular", "rough_specular", "none")
+
+#: Full width at half maximum [deg] of the ``rough_specular`` lobe when none is given. The
+#: measured BRDF peaks of tungsten are 5-10 deg wide and widen with surface roughness.
+DEFAULT_LOBE_FWHM = 8.0
+#: Attempts to scatter into the lobe without crossing the surface before giving up and
+#: returning the mirror direction.
+LOBE_MAX_TRIES = 8
 
 TUNGSTEN_DATA = Path(raysect.optical.library.metal.__file__).parent / "data" / "tungsten.json"
 
@@ -79,6 +98,23 @@ class NodeTemperature:
         return float(np.dot(weights, self.values[nodes]))
 
 
+class CellTemperature:
+    """One temperature [K] per triangle of a raysect ``Mesh``: flat emission inside a triangle.
+
+    Set ``values`` (M,) [K] before rendering, in the triangle order of the raysect ``Mesh``
+    (the mesh's degenerate triangles are dropped, so this is in general not the order of the
+    irflow surface mesh). Unlike :class:`NodeTemperature` this does not smooth a peak across
+    neighbouring triangles, which matters for thermal models that solve per triangle.
+    """
+
+    def __init__(self, values: np.ndarray | None = None) -> None:
+        self.values = np.zeros(0) if values is None else np.asarray(values, dtype=float)
+
+    def at(self, intersection: Intersection) -> float:
+        """Temperature [K] of the triangle that was hit."""
+        return float(self.values[intersection.triangle])
+
+
 class ConstantTemperature:
     """The same temperature [K] everywhere on a surface."""
 
@@ -89,7 +125,7 @@ class ConstantTemperature:
         return self.value
 
 
-TemperatureSource = Union[NodeTemperature, ConstantTemperature]
+TemperatureSource = Union[NodeTemperature, CellTemperature, ConstantTemperature]
 
 
 class GreyEmitter(NullVolume):
@@ -178,6 +214,12 @@ class SpecularSurface(NullVolume):
         self.temperature = temperature
         self.reflectance = reflectance
 
+    def outgoing_direction(
+        self, incident: Vector3D, normal: Normal3D, cos_signed: float
+    ) -> Vector3D:
+        """Direction the reflected ray leaves in, in the primitive frame: the mirror ray."""
+        return incident - normal * (2.0 * cos_signed)
+
     def evaluate_surface(
         self,
         world: World,
@@ -196,7 +238,9 @@ class SpecularSurface(NullVolume):
         incident = ray.direction.transform(world_to_primitive).normalise()
         normal = normal.normalise()
         cos_signed = normal.dot(incident)
-        reflected = (incident - normal * (2.0 * cos_signed)).transform(primitive_to_world)
+        reflected = self.outgoing_direction(incident, normal, cos_signed).transform(
+            primitive_to_world
+        )
 
         # The reflected ray starts on the side of the surface the incident ray came from.
         start = inside_point if cos_signed > 0.0 else outside_point
@@ -206,6 +250,60 @@ class SpecularSurface(NullVolume):
         emission = planck_radiance(spectrum.wavelengths, self.temperature.at(intersection))
         spectrum.samples[:] = reflectance * spectrum.samples + (1.0 - reflectance) * emission
         return spectrum
+
+
+def scatter_into_lobe(direction: Vector3D, sigma: float) -> Vector3D:
+    """A direction drawn from a Gaussian lobe of standard deviation ``sigma`` [rad].
+
+    The offset from ``direction`` is an isotropic two-dimensional Gaussian in the plane
+    perpendicular to it, so its polar angle is Rayleigh distributed and its azimuth uniform.
+    """
+    # uniform() is in [0, 1); keep the logarithm finite
+    polar = sigma * np.sqrt(-2.0 * np.log(max(1.0 - uniform(), 1e-12)))
+    azimuth = 2.0 * np.pi * uniform()
+    tangent = direction.orthogonal()
+    bitangent = direction.cross(tangent)
+    return (
+        direction * np.cos(polar)
+        + tangent * (np.sin(polar) * np.cos(azimuth))
+        + bitangent * (np.sin(polar) * np.sin(azimuth))
+    ).normalise()
+
+
+class RoughSpecularSurface(SpecularSurface):
+    """Opaque surface whose reflection is a narrow Gaussian lobe about the mirror direction.
+
+    ``lobe_fwhm`` is the full width at half maximum [deg] of the lobe in scattering angle.
+    One direction is drawn per hit, so a reflection is sampled stochastically as a diffuse
+    one is, but over a solid angle smaller by about (lobe_fwhm / 90 deg)^2, which is why it
+    needs far fewer rays per pixel than ``diffuse`` for the same noise.
+
+    Directions scattered through the surface are redrawn, and the mirror direction is used if
+    none of :data:`LOBE_MAX_TRIES` attempts stays on the incident side. That only happens at
+    near-grazing incidence, where the lobe straddles the surface.
+    """
+
+    def __init__(
+        self, temperature: TemperatureSource, reflectance: Reflectance, lobe_fwhm: float
+    ) -> None:
+        super().__init__(temperature, reflectance)
+        self.lobe_fwhm = float(lobe_fwhm)
+        # FWHM = 2 sqrt(2 ln 2) sigma for a Gaussian
+        self.sigma = np.radians(self.lobe_fwhm) / (2.0 * np.sqrt(2.0 * np.log(2.0)))
+
+    def outgoing_direction(
+        self, incident: Vector3D, normal: Normal3D, cos_signed: float
+    ) -> Vector3D:
+        """A direction from the lobe about the mirror ray, on the incident side."""
+        mirror = (incident - normal * (2.0 * cos_signed)).normalise()
+        # The mirror ray leaves on the side the incident ray came from, so its normal
+        # component has the opposite sign to the incident ray's.
+        side = -1.0 if cos_signed > 0.0 else 1.0
+        for _ in range(LOBE_MAX_TRIES):
+            direction = scatter_into_lobe(mirror, self.sigma)
+            if side * normal.dot(direction) > 0.0:
+                return direction
+        return mirror
 
 
 @lru_cache(maxsize=1)
@@ -248,6 +346,17 @@ def check_material(
                 f"{where}: reflection must be one of {REFLECTION_TYPES}, "
                 f"got {spec['reflection']!r}"
             )
+        if "lobe_fwhm" in spec:
+            if spec["reflection"] != "rough_specular":
+                raise ValueError(
+                    f"{where}: 'lobe_fwhm' only applies to reflection 'rough_specular', "
+                    f"not {spec['reflection']!r}"
+                )
+            lobe_fwhm = float(spec["lobe_fwhm"])
+            if not 0.0 < lobe_fwhm < 180.0:
+                raise ValueError(
+                    f"{where}: lobe_fwhm must be between 0 and 180 degrees, got {lobe_fwhm}"
+                )
 
 
 def band_normal_emissivity(
@@ -286,6 +395,12 @@ def make_material(spec: Mapping[str, Any], temperature: TemperatureSource) -> Ma
         return GreyEmitter(temperature, emissivity)
     if spec["reflection"] == "specular":
         return SpecularSurface(temperature, GreyReflectance(1.0 - emissivity))
+    if spec["reflection"] == "rough_specular":
+        return RoughSpecularSurface(
+            temperature,
+            GreyReflectance(1.0 - emissivity),
+            float(spec.get("lobe_fwhm", DEFAULT_LOBE_FWHM)),
+        )
     return Add(
         Lambert(ConstantSF(1.0 - emissivity)),
         GreyEmitter(temperature, emissivity),

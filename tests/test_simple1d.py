@@ -159,6 +159,30 @@ def test_node_values_are_area_weighted_averages() -> None:
     np.testing.assert_allclose(filled[:, :4], node_values[:, :4])
 
 
+def test_cell_temperatures_are_the_unsmoothed_result(config: dict[str, Any]) -> None:
+    # One hot triangle (nodes 0, 1, 2) with a cold neighbour on each of its edges. Every node
+    # of the hot triangle is shared, so the node values average the hot triangle away, while
+    # the cell values are the analytic steady temperature of each slab.
+    nodes = np.array(
+        [[0, 0, 0], [1, 0, 0], [0.5, 0.9, 0], [0.5, -0.9, 0], [1.6, 0.9, 0], [-0.6, 0.9, 0]],
+        dtype=float,
+    )
+    triangles = np.array([[0, 1, 2], [0, 3, 1], [1, 4, 2], [2, 5, 0]])
+    mesh = SurfaceMesh(nodes=nodes, triangles=triangles)
+    heat_flux = np.array([2.0e6, 0.0, 0.0, 0.0])
+    backend = BackendSimple1D(config)
+
+    backend.run(Path("unused"), HeatFluxField(mesh=mesh, heat_flux=heat_flux))
+    result = backend.get_result()
+
+    expected = 373.0 + heat_flux * config["thickness"] / K  # T_back + q L / k, per triangle
+    assert result.cell_temperature is not None
+    assert result.cell_temperature.shape == (1, mesh.n_cells)
+    assert result.cell_temperature[0] == pytest.approx(expected)
+    assert result.cell_temperature.max() >= result.temperature.max()
+    assert result.cell_temperature.max() > result.temperature.max() + 100.0  # smoothing is real
+
+
 def test_runs_as_thermal_model_step(
     tmp_path: Path, config: dict[str, Any], heat_flux_field: HeatFluxField
 ) -> None:

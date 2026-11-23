@@ -2,7 +2,8 @@
 
 - Heat flux: one ``.vtp`` file with cell array ``heat_flux``.
 - Temperature: a ``.pvd`` collection (opens as a time series in ParaView) pointing to one
-  ``.vtp`` file per time, each with point array ``temperature``.
+  ``.vtp`` file per time, each with point array ``temperature`` and, if the thermal model
+  reported per-triangle values, the cell array ``cell_temperature``.
 - Camera images: a ``.pvd`` collection pointing to one ``.vti`` image per time, each with
   cell arrays ``radiance`` and ``apparent_temperature`` (one cell per pixel) and field arrays
   ``wavelength_range`` and ``assumed_emissivity``.
@@ -22,6 +23,8 @@ from irflow.data import CameraImages, HeatFluxField, SurfaceMesh, TemperatureFie
 HEAT_FLUX_FILE = "heat_flux.vtp"
 TEMPERATURE_FILE = "temperature.pvd"
 IMAGES_FILE = "images.pvd"
+#: Cell array holding the optional per-triangle temperature of a TemperatureField
+CELL_TEMPERATURE_ARRAY = "cell_temperature"
 
 
 def read_triangle_mesh(path: str | Path) -> tuple[SurfaceMesh, dict[str, Any], dict[str, Any]]:
@@ -97,7 +100,11 @@ def load_heat_flux(path: str | Path, array_name: str = "heat_flux") -> HeatFluxF
 
 
 def save_temperature(field: TemperatureField, directory: Path) -> Path:
-    """Write ``<directory>/temperature.pvd`` and a ``temperature/temperature_NNNN.vtp`` per time."""
+    """Write ``<directory>/temperature.pvd`` and a ``temperature/temperature_NNNN.vtp`` per time.
+
+    A per-triangle temperature, if the thermal model reported one, is written next to the node
+    values as the cell array ``cell_temperature``.
+    """
     directory = Path(directory)
     series_dir = directory / "temperature"
     series_dir.mkdir(parents=True, exist_ok=True)
@@ -106,6 +113,8 @@ def save_temperature(field: TemperatureField, directory: Path) -> Path:
     for index in range(len(field.times)):
         polydata = to_polydata(field.mesh)
         polydata.point_data["temperature"] = field.temperature[index]
+        if field.cell_temperature is not None:
+            polydata.cell_data[CELL_TEMPERATURE_ARRAY] = field.cell_temperature[index]
         file_name = f"temperature_{index:04d}.vtp"
         polydata.save(series_dir / file_name)
         files.append(f"temperature/{file_name}")
@@ -116,12 +125,35 @@ def save_temperature(field: TemperatureField, directory: Path) -> Path:
 
 
 def load_temperature(path: str | Path) -> TemperatureField:
-    """Read a temperature time series from a ``.pvd`` collection written by irflow."""
-    times, files = read_collection(path)
-    mesh, _, _ = read_triangle_mesh(files[0])
-    temperature = [read_triangle_mesh(file)[2]["temperature"] for file in files]
+    """Read a temperature time series from a ``.pvd`` collection written by irflow.
 
-    return TemperatureField(mesh=mesh, times=times, temperature=np.array(temperature))
+    The per-triangle temperature is read back if the files carry the ``cell_temperature``
+    cell array, and is ``None`` otherwise.
+    """
+    times, files = read_collection(path)
+    mesh, cell_data, point_data = read_triangle_mesh(files[0])
+    # One file is read at a time: a long series on a large mesh does not fit in memory twice.
+    temperature = [point_data["temperature"]]
+    has_cells = CELL_TEMPERATURE_ARRAY in cell_data
+    cell_temperature = [cell_data[CELL_TEMPERATURE_ARRAY]] if has_cells else []
+
+    for file in files[1:]:
+        _, cell_data, point_data = read_triangle_mesh(file)
+        temperature.append(point_data["temperature"])
+        if has_cells:
+            if CELL_TEMPERATURE_ARRAY not in cell_data:
+                raise KeyError(
+                    f"No cell array '{CELL_TEMPERATURE_ARRAY}' in {file}, while the first file "
+                    f"of {path} has one. The time series is inconsistent."
+                )
+            cell_temperature.append(cell_data[CELL_TEMPERATURE_ARRAY])
+
+    return TemperatureField(
+        mesh=mesh,
+        times=times,
+        temperature=np.array(temperature),
+        cell_temperature=np.array(cell_temperature) if has_cells else None,
+    )
 
 
 def save_images(images: CameraImages, directory: Path) -> Path:

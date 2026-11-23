@@ -15,12 +15,20 @@ from typing import Any
 import numpy as np
 import pytest
 from numpy.typing import ArrayLike
+from raysect.core import Normal3D, Vector3D
 from scipy.constants import Boltzmann, Planck, Stefan_Boltzmann, speed_of_light
 from scipy.integrate import quad
 
 import irflow.io
 from irflow import IRFlow, OpticalModel
 from irflow.backends.optical.planck import apparent_temperature, planck_radiance
+from irflow.backends.optical.raysect_materials import (
+    ConstantTemperature,
+    GreyReflectance,
+    RoughSpecularSurface,
+    scatter_into_lobe,
+)
+from irflow.backends.tm.simple1d import cell_to_node_average
 from irflow.data import CameraImages, HeatFluxField, SurfaceMesh, TemperatureField
 from irflow.io.vtk import to_polydata
 
@@ -255,6 +263,65 @@ def test_temperature_is_interpolated_inside_triangles(
         assert image[:, column].mean() == pytest.approx(EMISSIVITY * mean_band, rel=0.02)
 
 
+def averaged_field(mesh: SurfaceMesh, cell_values: ArrayLike) -> TemperatureField:
+    """Field whose node values are the area-weighted average of ``cell_values``, as simple1d."""
+    cell_temperature = np.atleast_2d(np.asarray(cell_values, dtype=float))
+    return TemperatureField(
+        mesh=mesh,
+        times=np.arange(len(cell_temperature), dtype=float),
+        temperature=cell_to_node_average(mesh, cell_temperature),
+        cell_temperature=cell_temperature,
+    )
+
+
+def test_cell_temperature_source_agrees_with_node_on_a_uniform_field(
+    tmp_path: Path, square_mesh: SurfaceMesh, camera_config: dict[str, Any]
+) -> None:
+    # Averaging is a no-op on a uniform field, so flat per-triangle emission and interpolated
+    # node emission must give the same image; only this makes the two sources comparable.
+    field = averaged_field(square_mesh, [650.0, 650.0])
+    np.testing.assert_allclose(field.temperature, 650.0)
+
+    node_image = render(camera_config, field, tmp_path).radiance
+    cell_image = render({**camera_config, "temperature_source": "cell"}, field, tmp_path).radiance
+
+    # Only raysect's float32 barycentric weights differ (they do not sum to exactly 1)
+    np.testing.assert_allclose(cell_image, node_image, rtol=1e-5)
+
+
+def test_cell_temperature_source_keeps_a_single_hot_triangle(
+    tmp_path: Path, square_mesh: SurfaceMesh, camera_config: dict[str, Any]
+) -> None:
+    # Triangle 0 (nodes (0,0), (1,0), (1,1)) is hot, triangle 1 is cold. The nodes on their
+    # common edge, (0,0) and (1,1), are averaged down to 700 K, and the only node that keeps
+    # 1000 K is the corner (1,0) outside the camera view, so the node image stays well below
+    # the peak. Per-triangle emission is flat 1000 K over all of triangle 0, in particular over
+    # the bottom right pixel, which lies wholly inside it (there x > 0.74 and y < 0.38, so y < x).
+    peak, cold = 1000.0, 400.0
+    field = averaged_field(square_mesh, [peak, cold])
+    np.testing.assert_allclose(field.temperature[0, [0, 2]], 700.0)
+
+    node_peak = np.nanmax(render(camera_config, field, tmp_path).apparent_temperature)
+    cell_images = render({**camera_config, "temperature_source": "cell"}, field, tmp_path)
+    cell_peak = np.nanmax(cell_images.apparent_temperature)
+
+    # The default assumed emissivity is the surface's own, so apparent T is the true T here
+    assert cell_peak == pytest.approx(peak, rel=1e-3)
+    assert cell_images.apparent_temperature[0, -1, -1] == pytest.approx(peak, rel=1e-3)
+    assert node_peak < 0.9 * peak  # the node values smooth the peak away
+
+
+def test_cell_temperature_source_needs_cell_values(
+    tmp_path: Path, square_mesh: SurfaceMesh, camera_config: dict[str, Any]
+) -> None:
+    camera_config["temperature_source"] = "cell"
+    field = uniform_field(square_mesh, 650.0)  # node values only, as OpenFOAM reports them
+    assert field.cell_temperature is None
+
+    with pytest.raises(ValueError, match="temperature_source='cell'"):
+        render(camera_config, field, tmp_path)
+
+
 def test_camera_looking_away_sees_nothing(
     tmp_path: Path, square_mesh: SurfaceMesh, camera_config: dict[str, Any]
 ) -> None:
@@ -297,6 +364,12 @@ def enclosure_images(
         ({"type": "tungsten"}, 300),  # reflectivity ~0.97: needs many reflections
         ({"type": "grey", "emissivity": 0.3, "reflection": "diffuse"}, 60),
         ({"type": "grey", "emissivity": 0.3, "reflection": "specular"}, 60),
+        ({"type": "grey", "emissivity": 0.3, "reflection": "rough_specular"}, 60),
+        (
+            {"type": "grey", "emissivity": 0.3, "reflection": "rough_specular",
+             "lobe_fwhm": 30.0},
+            60,
+        ),
     ],
 )
 def test_closed_isothermal_enclosure_looks_like_a_black_body(
@@ -307,6 +380,54 @@ def test_closed_isothermal_enclosure_looks_like_a_black_body(
     camera_config["max_reflections"] = max_reflections
     images = enclosure_images(tmp_path, camera_config, material, temperature=900.0)
     np.testing.assert_allclose(images.radiance, band_radiance(900.0), rtol=0.02)
+
+
+def test_rough_specular_lobe_has_the_requested_width() -> None:
+    # The offset from the mirror direction is an isotropic 2D Gaussian of standard deviation
+    # sigma per axis, so its polar angle theta obeys E[theta^2] = 2 sigma^2.
+    direction = Vector3D(0.3, -0.5, 0.8).normalise()
+    sigma = np.radians(8.0) / (2.0 * np.sqrt(2.0 * np.log(2.0)))
+    scattered = [scatter_into_lobe(direction, sigma) for _ in range(20000)]
+
+    angles = np.array([np.arccos(min(1.0, direction.dot(s))) for s in scattered])
+    assert np.sqrt(np.mean(angles**2) / 2.0) == pytest.approx(sigma, rel=0.05)
+    np.testing.assert_allclose([s.length for s in scattered], 1.0, atol=1e-12)
+
+
+def test_rough_specular_reflection_never_goes_through_the_surface() -> None:
+    # A wide lobe at near-grazing incidence straddles the surface: those draws are redrawn.
+    material = RoughSpecularSurface(ConstantTemperature(900.0), GreyReflectance(0.8), 40.0)
+    normal = Normal3D(0.0, 0.0, 1.0)
+    incident = Vector3D(0.99, 0.0, -0.1).normalise()  # arrives from above, almost grazing
+    cos_signed = normal.dot(incident)
+
+    outgoing = [material.outgoing_direction(incident, normal, cos_signed) for _ in range(2000)]
+    assert min(normal.dot(d) for d in outgoing) > 0.0  # all leave on the incident side
+    # and they scatter about the mirror ray rather than collapsing onto it
+    mirror = (incident - normal * (2.0 * cos_signed)).normalise()
+    assert max(np.arccos(min(1.0, mirror.dot(d))) for d in outgoing) > np.radians(5.0)
+
+
+def test_rough_specular_approaches_a_mirror_as_the_lobe_narrows() -> None:
+    normal = Normal3D(0.0, 0.0, 1.0)
+    incident = Vector3D(0.4, 0.2, -0.9).normalise()
+    cos_signed = normal.dot(incident)
+    mirror = (incident - normal * (2.0 * cos_signed)).normalise()
+
+    spread = []
+    for lobe_fwhm in (20.0, 2.0):
+        material = RoughSpecularSurface(ConstantTemperature(900.0), GreyReflectance(0.8),
+                                        lobe_fwhm)
+        angles = [
+            np.arccos(min(1.0, mirror.dot(material.outgoing_direction(incident, normal,
+                                                                      cos_signed))))
+            for _ in range(2000)
+        ]
+        spread.append(float(np.mean(angles)))
+
+    # ten times narrower lobe, so about ten times closer to the mirror direction
+    assert spread[1] < 0.2 * spread[0]
+    assert spread[1] < np.radians(2.0)
 
 
 @pytest.mark.parametrize("max_reflections", [0, 2])
@@ -599,6 +720,7 @@ def change(config: dict[str, Any], keys: tuple[str, ...], value: Any) -> None:
         (("materials", "grey", "type"), "plastic", "'type' must be one of"),
         (("materials", "grey", "emissivity"), 1.5, "emissivity must be in"),
         (("materials", "grey", "reflection"), "glossy", "reflection must be one of"),
+        (("materials", "grey", "lobe_fwhm"), 5.0, "only applies to reflection 'rough_specular'"),
         (("materials", "grey", "reflection"), DELETE, "missing key 'reflection'"),
         (("materials", "metal"), {"type": "tungsten", "roughness": 0.1}, "unknown key"),
         # scene

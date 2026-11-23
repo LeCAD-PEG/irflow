@@ -40,6 +40,24 @@ def test_temperature_must_match_times_and_nodes(square_mesh: SurfaceMesh) -> Non
         TemperatureField(mesh=square_mesh, times=np.array([0.0, 1.0]), temperature=np.zeros((1, 4)))
 
 
+def test_cell_temperature_is_optional_and_must_match_cells(square_mesh: SurfaceMesh) -> None:
+    times, nodes = np.array([0.0, 1.0]), np.zeros((2, 4))
+    plain = TemperatureField(mesh=square_mesh, times=times, temperature=nodes)
+    assert plain.cell_temperature is None
+
+    field = TemperatureField(
+        mesh=square_mesh, times=times, temperature=nodes, cell_temperature=np.zeros((2, 2))
+    )
+    assert field.cell_temperature is not None
+    assert field.cell_temperature.shape == (2, square_mesh.n_cells)
+
+    for wrong in [np.zeros((2, 4)), np.zeros((1, 2)), np.zeros(2)]:  # nodes, times, 1D
+        with pytest.raises(ValueError, match="cell_temperature"):
+            TemperatureField(
+                mesh=square_mesh, times=times, temperature=nodes, cell_temperature=wrong
+            )
+
+
 def test_steady_temperature_has_one_time(square_mesh: SurfaceMesh) -> None:
     field = TemperatureField(mesh=square_mesh, times=0.0, temperature=np.zeros((1, 4)))  # type: ignore[arg-type]
     assert field.times.shape == (1,)

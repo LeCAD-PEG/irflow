@@ -78,6 +78,7 @@ class OpticalModel:
                     "pixel_samples",
                     "spectral_bins",
                     "processes",
+                    "temperature_source",
                 ],
                 where=f"OpticalModel config (backend '{backend_code}')",
             )
