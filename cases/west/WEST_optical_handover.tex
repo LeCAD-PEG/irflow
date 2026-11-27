@@ -1,0 +1,1600 @@
+% WEST_optical_handover.tex
+% Handover document for the optical (ray-tracing) part of the WEST synthetic IR work in irflow.
+% Build:  pdflatex WEST_optical_handover.tex   (run twice, for the table of contents)
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=25mm]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{microtype}
+\usepackage{tikz}
+\usepackage{xspace}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds,calc}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,%
+            urlcolor=blue!50!black]{hyperref}
+
+% ---------------------------------------------------------------------------
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\degr}{$^{\circ}$\xspace}
+\newcommand{\degC}{\,$^{\circ}$C\xspace}
+\newcommand{\um}{\textmu m\xspace}
+\newcommand{\irflow}{\code{irflow}\xspace}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  language=Python,
+  showstringspaces=false,
+  breaklines=true,
+  frame=single,
+  framesep=4pt,
+  rulecolor=\color{gray!50},
+  backgroundcolor=\color{gray!7},
+  columns=fullflexible,
+  keywordstyle=\color{blue!55!black},
+  stringstyle=\color{green!35!black},
+  commentstyle=\itshape\color{gray!55!black},
+  aboveskip=8pt, belowskip=8pt,
+}
+\lstdefinestyle{shell}{language=bash, keywordstyle=\color{black}}
+
+\captionsetup{font=small,labelfont=bf}
+
+% Long \texttt identifiers and paths cannot be hyphenated; give TeX room rather than
+% letting them stick into the margin.
+\setlength{\emergencystretch}{3em}
+\sloppy
+\hbadness=10000   % the ragged narrow columns of the tables and TikZ nodes are intentional
+\vbadness=10000
+
+\title{\bfseries WEST synthetic infrared diagnostic\\[2mm]
+       \large Handover of the optical (ray-tracing) model in \irflow}
+\author{Matic Brank\\[1mm]
+        \small Faculty of Mechanical Engineering, University of Ljubljana\\
+        \small \texttt{matic.brank@fs.uni-lj.si}}
+\date{27 November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+\irflow{} chains three simulation steps --- field line tracing, a thermal model and an optical
+model --- into a synthetic infrared (IR) camera diagnostic for tokamaks. This document hands
+over the \emph{third} step, the ray tracer, as it stands for the WEST case. It explains what
+arrives at the optical step and in what form, how the raysect backend turns a surface
+temperature field into a camera image, and --- the other half of the point --- what a
+\emph{proper} comparison against M.-H.\ Aumeunier's published experimental IR images of WEST
+would require. It closes with an honest list of the model's limitations, one well-characterised
+unfixed bug that makes a good first task, and a practical getting-started section. Numbers
+quoted here come from the project's own reference notes and run records; where a number is a
+modelling input rather than a measurement, it says so.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ===========================================================================
+\section{What \irflow{} is}
+\label{sec:what}
+
+\subsection{The idea}
+
+An IR camera on a tokamak does not measure temperature. It measures radiance in a wavelength
+band, and somebody converts that to a number called a temperature using an assumed emissivity.
+To compare a simulation with such a camera you therefore have to simulate the whole chain:
+where the plasma deposits power, how hot that makes the surface, and what radiance a camera at
+a given place in the vessel actually collects --- including radiance that the surface did not
+emit but only reflected.
+
+\irflow{} is that chain, in three steps:
+
+\begin{enumerate}[label=\textbf{\arabic*.},leftmargin=*]
+  \item \textbf{Field line tracing (FLT)} --- follow magnetic field lines from a target mesh
+        out into the scrape-off layer (SOL), work out which triangles are wetted and how far
+        each is from the separatrix, and assign a heat flux. Output: one number per triangle,
+        in W/m$^2$.
+  \item \textbf{Thermal model (TM)} --- solve the heat equation in the plasma-facing component
+        and report the temperature of its surface, as a function of time. Output: temperature
+        on the surface mesh, one field per time step.
+  \item \textbf{Optical model} --- place a camera in the vessel, trace rays, integrate Planck's
+        law over the camera band, add reflections, and invert the result to an apparent
+        (brightness) temperature. Output: one image per time step.
+\end{enumerate}
+
+Each step has interchangeable \emph{backends} (external or internal codes). The step objects and
+the data passed between them are the fixed part; the backends are the replaceable part.
+
+\subsection{Where the code lives}
+
+The repository root used throughout this document is
+\code{/home/ITER/brankm/work/irflow}. Table~\ref{tab:codemap} lists the parts that matter for
+the optical step; the full code map is in \code{CLAUDE.md} at the repository root.
+
+\begin{table}[htbp]
+\centering\small
+\caption{The files you will actually work in. Paths are relative to the repository root.}
+\label{tab:codemap}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+\textbf{Path} & \textbf{Role} \\
+\midrule
+\code{src/irflow/flow.py} & \code{IRFlow}: makes the case directory, runs the steps in order,
+  saves each result and hands it to the next step. \\
+\code{src/irflow/data.py} & The data contracts: \code{SurfaceMesh}, \code{HeatFluxField},
+  \code{TemperatureField}, \code{CameraImages}. Validated dataclasses, SI units. \\
+\code{src/irflow/steps/optical\_model.py} & The \code{OpticalModel} step: config validation,
+  \code{input\_data=} for running the step alone, backend selection. \\
+\code{src/irflow/backends/optical/raysect.py} & The raysect backend: builds the world, renders
+  one image per time, inverts to apparent temperature. \\
+\code{src/irflow/backends/optical/raysect\_cameras.py} & Camera models
+  (\code{pinhole}, \code{opencv}, \code{vectors}) and the pixel conventions. \\
+\code{src/irflow/backends/optical/raysect\_materials.py} & Material library: grey
+  (diffuse / specular / rough specular / none), Fresnel tungsten, temperature sources. \\
+\code{src/irflow/backends/optical/planck.py} & Planck radiance, the band integral, and the
+  inversion to apparent temperature. No raysect dependency. \\
+\code{src/irflow/io/vtk.py} & Readers and writers for \code{.vtp}, \code{.pvd}, \code{.vti}. \\
+\code{tests/test\_optical\_model.py} & What is already pinned by tests (see
+  \S\ref{sec:tests}). \\
+\code{cases/west/} & The WEST drivers and documentation:
+  \code{riptrace\_simple1d\_raysect.py}, \code{make\_target.py},
+  \code{run\_riptrace\_fullwall.py}, \code{run\_chain.slm}, \code{WEST\_CASE.md},
+  \code{WEST\_IR\_REFERENCE.md}. \\
+\code{cases/iter\_icrh/optical.py} & A second worked example (ITER ICRH antenna) that applied
+  the same reference data; useful to read, but this document is about WEST. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{How a case is run}
+
+A case is an ordinary Python script. It builds a list of step objects and hands them to
+\code{IRFlow}:
+
+\begin{lstlisting}
+from irflow import IRFlow, OpticalModel, ThermalModel
+
+tm = ThermalModel(name="west_simple1d", backend_code="simple1d", config=config_tm,
+                  input_data="/scratch/users/brankm/irflow_west/sn5358_retracted_heat_flux.vtp")
+optical = OpticalModel(name="west_ir_camera", backend_code="raysect", config=config_optical)
+
+IRFlow(case_name="WEST_sn5358_retracted_ir_images",
+       root_dir="/scratch/users/brankm/irflow_studies",
+       steps=[tm, optical],
+       overwrite=True).run()
+\end{lstlisting}
+
+\code{IRFlow} creates \code{<root\_dir>/<case\_name>/} (refusing to overwrite unless
+\code{overwrite=True}), then for each enabled step creates
+\code{<case\_name>/<step.dir\_name>/}, runs the step there, saves the result in every format of
+\code{save\_formats} (currently only \code{"vtk"}), and passes the result to the next step ---
+\emph{unless} that step was given its own \code{input\_data}, in which case
+\code{has\_own\_input} is \code{True} and \code{IRFlow} leaves it alone. That is how the WEST
+case skips the FLT step: the field line tracing was run separately, outside \irflow.
+
+Two rules that are easy to get wrong and are enforced by the project's conventions:
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Never write outputs into the repository or into \code{\$HOME}.} All
+        \code{root\_dir}s point at \code{/scratch/users/<user>/}. The home filesystem on this
+        cluster has been at 94\,\% of its quota.
+  \item \textbf{Large meshes are not in git.} \code{cases/*/data/} is git-ignored; the WEST
+        first wall CAD alone is 1.3\,GB.
+\end{itemize}
+
+% ===========================================================================
+\section{Steps 1 and 2: what arrives at the optical step}
+\label{sec:chain}
+
+The diagram in Figure~\ref{fig:chain} is the thing to memorise. Everything else in this
+section is a caption for it.
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\sffamily\small,
+  box/.style  ={draw, rounded corners=2pt, align=left, inner sep=5pt, minimum height=14mm},
+  inp/.style  ={box, fill=blue!6,   draw=blue!45,   text width=48mm},
+  code/.style ={box, fill=orange!14, draw=orange!65!black, very thick, text width=42mm},
+  data/.style ={box, fill=green!10,  draw=green!45!black, text width=50mm},
+  file/.style ={box, fill=gray!10,   draw=gray!60, dashed, text width=40mm},
+  hdr/.style  ={font=\sffamily\bfseries},
+  arr/.style  ={-{Stealth[length=3mm,width=2.2mm]}, thick, draw=black!70},
+  pass/.style ={-{Stealth[length=3mm,width=2.2mm]}, thick, draw=green!45!black},
+]
+
+% column x positions
+\def\cA{0}  \def\cB{6.6} \def\cC{13.4} \def\cD{20.3}
+% row y positions
+\def\rA{0}  \def\rB{-5.0} \def\rC{-10.0}
+
+% --- headers
+\node[hdr] at (\cA,3.0) {INPUT};
+\node[hdr] at (\cB,3.0) {STEP / BACKEND};
+\node[hdr] at (\cC,3.0) {DATA OBJECT (\code{irflow.data})};
+\node[hdr] at (\cD,3.0) {SAVED FILE};
+
+% ===================== STEP 1 : FLT
+\node[inp]  (i1) at (\cA,\rA) {%
+  \textbf{Target surface mesh}\\[1mm]
+  WEST: 5 components, merged,\\
+  1\,904\,879 triangles\\[1mm]
+  \textbf{Shadow geometry}\\
+  3 front surfaces + 12 CAD\\
+  = 8\,762\,626 triangles\\[1mm]
+  \textbf{Equilibrium} SN5358 $t$=8\,s\\
+  $P_{\rm SOL}$=1\,MW, $\lambda_q$=4\,mm, $S$=1.5\,mm};
+\node[code] (c1) at (\cB,\rA) {%
+  \textbf{Step 1: \code{FieldLineTracing}}\\[1mm]
+  backends:\\
+  \ \ \textbf{riptrace} (primary, in-process)\\
+  \ \ gyrohit (reads precomputed VTK)\\[1mm]
+  profile: Eich (diverted) or\\
+  \ \ exponential (limiter)};
+\node[data] (d1) at (\cC,\rA) {%
+  \textbf{\code{HeatFluxField}}\\[1mm]
+  \code{mesh}: \code{SurfaceMesh}\\
+  \code{heat\_flux}: $(M,)$ [W/m$^2$],\\
+  \emph{one value per triangle}};
+\node[file] (f1) at (\cD,\rA) {%
+  \code{FieldLineTracing/}\\
+  \code{heat\_flux.vtp}\\[1mm]
+  cell array \code{heat\_flux}};
+
+% ===================== STEP 2 : TM
+\node[inp]  (i2) at (\cA,\rB) {%
+  \code{HeatFluxField} from step 1,\\
+  or \code{input\_data=".../heat\_flux.vtp"}\\[1mm]
+  \textbf{WEST \code{simple1d} config}\\
+  10\,mm tungsten slab\\
+  $\rho$=19250, $c$=132, $k$=174\\
+  back face fixed at 383.15\,K\\
+  transient 0--5\,s, $\Delta t$=0.25\,s};
+\node[code] (c2) at (\cB,\rB) {%
+  \textbf{Step 2: \code{ThermalModel}}\\[1mm]
+  backends:\\
+  \ \ \textbf{simple1d} (1D slab per triangle)\\
+  \ \ openfoam (\code{foamMultiRun}, 3D)\\
+  \ \ elmerfem, heatfem\\[1mm]
+  overlap check: TM surface must\\
+  lie on the FLT surface};
+\node[data] (d2) at (\cC,\rB) {%
+  \textbf{\code{TemperatureField}}\\[1mm]
+  \code{mesh}: \code{SurfaceMesh}\\
+  \code{times}: $(N_t,)$ [s]\\
+  \code{temperature}: $(N_t,N)$ [K] \emph{at nodes}\\
+  \code{cell\_temperature}: $(N_t,M)$ [K]\\
+  \ \ \emph{per triangle, optional}\\
+  \ \ (\code{simple1d} only; \code{None} for\\
+  \ \ OpenFOAM / Elmer)};
+\node[file] (f2) at (\cD,\rB) {%
+  \code{ThermalModel/}\\
+  \code{temperature.pvd}\\
+  + \code{temperature/}\\
+  \ \ \code{temperature\_NNNN.vtp}\\[1mm]
+  point array \code{temperature},\\
+  cell array \code{cell\_temperature}};
+
+% ===================== STEP 3 : OPTICAL
+\node[inp]  (i3) at (\cA,\rC) {%
+  \code{TemperatureField} from step 2,\\
+  or \code{input\_data=".../temperature.pvd"}\\[1mm]
+  \textbf{+ \code{scene}}: machine components\\
+  (VTK surfaces, constant $T$)\\
+  \textbf{+ camera}, \textbf{materials}, band,\\
+  \code{max\_reflections}, \code{pixel\_samples}};
+\node[code] (c3) at (\cB,\rC) {%
+  \textbf{Step 3: \code{OpticalModel}}\\[1mm]
+  backend: \textbf{raysect} (only one)\\[1mm]
+  TM surface $\rightarrow$ raysect \code{Mesh}\\
+  one render per time step\\
+  radiance $\rightarrow$ apparent temperature};
+\node[data] (d3) at (\cC,\rC) {%
+  \textbf{\code{CameraImages}}\\[1mm]
+  \code{times}: $(N_t,)$ [s]\\
+  \code{radiance}: $(N_t,n_y,n_x)$ [W/(m$^2$sr)]\\
+  \code{apparent\_temperature}: $(N_t,n_y,n_x)$ [K]\\
+  \code{wavelength\_range} [nm]\\
+  \code{assumed\_emissivity}};
+\node[file] (f3) at (\cD,\rC) {%
+  \code{OpticalModel/}\\
+  \code{images.pvd}\\
+  + \code{images/image\_NNNN.vti}\\[1mm]
+  cell arrays \code{radiance},\\
+  \code{apparent\_temperature}\\
+  (rows flipped for ParaView)};
+
+% --- horizontal arrows
+\foreach \a/\b in {i1/c1, c1/d1, d1/f1, i2/c2, c2/d2, d2/f2, i3/c3, c3/d3, d3/f3}
+  \draw[arr] (\a) -- (\b);
+
+% --- vertical pass-down arrows
+\draw[pass] (d1.south) .. controls +(0,-1.6) and +(0,1.6) .. (i2.north);
+\draw[pass] (d2.south) .. controls +(0,-1.6) and +(0,1.6) .. (i3.north);
+\node[font=\sffamily\scriptsize\itshape, text=green!35!black,
+      fill=white, inner sep=1.5pt] at (10.6,-2.45)
+      {passed in memory by \code{set\_irflow\_pass\_data()}};
+\node[font=\sffamily\scriptsize\itshape, text=green!35!black,
+      fill=white, inner sep=1.5pt] at (10.6,-7.45)
+      {passed in memory by \code{set\_irflow\_pass\_data()}};
+
+\end{tikzpicture}}
+\caption{The three steps of \irflow{}, with the concrete WEST instance in each box. Blue =
+input, orange = code, green = the typed data object passed in memory, grey dashed = the file
+written on disk. A step given \code{input\_data=} sets \code{has\_own\_input = True} and
+\code{IRFlow} then does \emph{not} overwrite it with the previous step's result --- this is how
+the WEST case starts at the thermal model.}
+\label{fig:chain}
+\end{figure}
+
+\subsection{Step 1 in one paragraph}
+
+For WEST the field line tracing is done by \textbf{riptrace}, outside \irflow{}; the maps are
+read back in. Every target triangle is launched along the local field line (offset
+$3\times10^{-5}$\,m from the surface, RKF45 with tolerance $10^{-6}$, maximum length 200\,m)
+until it is either shadowed by another triangle or reaches the outboard midplane. The signed
+distance $d_{\rm rsep}$ from the separatrix at the outboard midplane then sets the flux: a plain
+exponential $\exp(-|d_{\rm rsep}|/\lambda)$ for a limiter configuration, or the Eich profile on
+the signed $d_{\rm rsep}$ (the PFCFlux model, $\lambda_q = 4$\,mm, $S = 1.5$\,mm) for a diverted
+one. \code{cases/west/run\_riptrace\_fullwall.py} does the tracing against the full first wall
+and \code{cases/west/make\_target.py} merges the per-component maps into one
+\code{heat\_flux.vtp}. For the reference case (\code{sn5358\_retracted}) the result is
+3.828\,MW/m$^2$ peak and 927.5\,kW on the lower divertor out of 928.0\,kW total, i.e.\ 93\,\% of
+the 1\,MW put into the SOL.
+
+\subsection{Step 2 in one paragraph}
+
+For WEST the thermal model is \textbf{\code{simple1d}}: one independent one-dimensional slab
+under every heat flux triangle --- 10\,mm of tungsten ($\rho = 19\,250$\,kg/m$^3$, $c = 132$\,J/(kg\,K),
+$k = 174$\,W/(m\,K)), 51 graded grid points, the back face held at the coolant temperature
+383.15\,K (110\degC), backward Euler from 0 to 5\,s in 0.25\,s steps. Lateral conduction is
+neglected, which is the whole reason it is cheap enough for a 1.9\,M-triangle surface.
+Triangles with no heat flux simply stay at 110\degC.
+
+Two things about its output matter downstream.
+\begin{itemize}[leftmargin=*]
+  \item \code{simple1d} solves \emph{per triangle} but \code{TemperatureField} requires
+        \emph{node} values, which are an area-weighted average over the surrounding triangles.
+        Averaging smooths a narrow strike-point peak badly: on the WEST reference case the
+        per-triangle maximum is 329.8\degC and the node maximum only 261.4\degC, a 68\degC
+        difference. The per-triangle values survive in the optional
+        \code{cell\_temperature} array, and the optical step reads them when you set
+        \code{"temperature\_source": "cell"}. \textbf{Do that whenever the thermal backend
+        provides them.} OpenFOAM and ElmerFEM solve on nodes and leave
+        \code{cell\_temperature} as \code{None}.
+  \item Radiation is not in the slab's energy balance, and that is defensible here: at 600\,K
+        with $\varepsilon = 0.15$, $\varepsilon\sigma T^4 \approx 1.1$\,kW/m$^2$, against the
+        3.8\,MW/m$^2$ being conducted --- 0.03\,\%. The thermal and the optical problems are
+        genuinely one-way coupled in this regime.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.78\textwidth]{fig_west_divertor_temperature.png}
+\caption{What arrives at the optical step: the \code{simple1d} surface temperature of the WEST
+divertor and baffle at $t = 5$\,s for the \code{sn5358\_retracted} case (node values; the
+per-triangle peak is higher, see text). The strike line is toroidally continuous and the
+castellation of the tiles is visible --- the load sits on the leading edge of each tile.}
+\label{fig:tmap}
+\end{figure}
+
+% ===========================================================================
+\section{The optical step in detail}
+\label{sec:optical}
+
+This is the part you are taking over. Read
+\code{src/irflow/backends/optical/raysect.py} alongside this section --- it is under 310 lines
+and its class docstring is the authoritative config reference.
+
+\subsection{What \code{OpticalModel} does}
+
+\code{OpticalModel} (\code{src/irflow/steps/optical\_model.py}) is a thin step wrapper. It
+
+\begin{enumerate}[leftmargin=*]
+  \item accepts a \code{TemperatureField} either from the previous step or, with
+        \code{input\_data=}, directly as an object or as the path of a
+        \code{temperature.pvd} written by \irflow{};
+  \item validates the config keys early --- before any long render --- including helpful errors
+        for keys that earlier versions of \irflow{} used
+        (\code{camera\_position}, \code{fov}, \code{emissivity}, \dots{} were folded into the
+        \code{camera} dict and into \code{materials});
+  \item constructs \code{BackendRaysect(**config)}, whose \code{\_\_init\_\_} performs the real
+        validation (camera geometry buildable, every material legal in the chosen band,
+        every \code{scene} mesh file present, \code{max\_reflections} $\ge 0$, \dots);
+  \item calls \code{backend.run(step\_dir, temperature)} and stores the \code{CameraImages}.
+\end{enumerate}
+
+\code{raysect} is currently the \emph{only} optical backend. A radiosity backend and an
+\code{optika} backend are on the roadmap; the step interface is deliberately backend-agnostic
+so adding one does not touch \code{OpticalModel}.
+
+\subsection{Assembling the scene}
+\label{sec:scene}
+
+\code{BackendRaysect.run()} builds a raysect \code{World} containing:
+
+\begin{description}[leftmargin=*,style=nextline]
+  \item[The thermal model surface] as a single raysect \code{Mesh} with
+        \code{smoothing=False}, \code{closed=False}, \code{tolerant=False}. Those flags are not
+        cosmetic: \code{tolerant=False} stops raysect from silently dropping degenerate
+        triangles and renumbering the rest, which would break the correspondence between
+        raysect's triangle index and \irflow{}'s. Degenerate triangles are removed \emph{first},
+        by \code{non\_degenerate\_cells()}, in float32 (raysect's coordinate precision), so the
+        two numberings stay identical by construction. If you ever change how the mesh is built,
+        this invariant is what you must preserve.
+  \item[\code{scene} components] --- a list of \code{\{"mesh": <VTK file>, "material": <name>,
+        "temperature": <K>\}}. Each becomes its own raysect \code{Mesh} with a
+        \code{ConstantTemperature} source. They occlude, emit and reflect, but they are not
+        traced by the FLT step and they cannot have a time-dependent temperature. They
+        \textbf{must not overlap} the thermal model surface --- cut that part out of them
+        instead.
+  \item[Nothing else.] There is no background, no ambient medium and no volume emission. A ray
+        that leaves the scene returns exactly zero, i.e.\ the surroundings are a cold black
+        void. This is \emph{the} structural assumption of the model and \S\ref{sec:enclosure}
+        is about what it costs you.
+\end{description}
+
+For the WEST reference case the scene is ten machine components held at 383.15\,K: the three
+ICRF antennas A1W/A2W/A3W, the LFS and HFS protections, the inner and outer bumpers, the lower
+protection panel, the ripple junction and the vacuum vessel. Some of them are \emph{outside} the
+field of view and are included anyway, precisely so that reflected rays land on real geometry.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\small,
+  surf/.style={draw=black!65, very thick},
+  ray/.style ={-{Stealth[length=2mm]}, thick},
+  lbl/.style ={font=\scriptsize}]
+
+\fill[blue!6,draw=blue!40] (0,2.6) rectangle (0.9,3.4);
+\node[lbl,align=center] at (0.45,3.9) {camera\\pixel};
+
+% surfaces
+\draw[surf,fill=orange!12] (2.2,0.6) -- (7.4,0.6) -- (7.4,1.0) -- (2.2,1.0) -- cycle;
+\node[lbl] at (4.8,0.35) {TM surface (\code{NodeTemperature} / \code{CellTemperature})};
+\draw[surf,fill=gray!15] (8.6,0.8) -- (10.2,4.0) -- (9.8,4.2) -- (8.2,1.0) -- cycle;
+\node[lbl,align=center,rotate=0] at (11.3,2.6) {\code{scene} component\\(\code{ConstantTemperature})};
+
+% ray path
+\draw[ray] (0.9,3.0) -- (3.3,1.0);
+\draw[ray] (3.3,1.0) -- (6.1,3.0);
+\draw[ray] (6.1,3.0) -- (9.05,2.0);
+\draw[ray,draw=red!70!black,dashed] (9.05,2.0) -- (6.6,4.3);
+\node[lbl,red!60!black] at (6.1,4.6) {escapes $\Rightarrow$ returns 0};
+
+% annotations
+\node[lbl,align=left] at (3.0,1.9) {bounce 1};
+\node[lbl,align=left] at (6.5,2.3) {bounce 2};
+\node[lbl,align=left] at (9.3,1.3) {bounce 3};
+\node[lbl,align=left,anchor=west] at (0.2,1.6)
+  {at each hit:\\
+   $L \leftarrow R\,L_{\rm reflected} + (1-R)\,B_\lambda(T_{\rm local})$\\
+   with $R = 1-\varepsilon$ (Kirchhoff)};
+\end{tikzpicture}
+\caption{What one camera ray does. Every hit returns $R$ times whatever the reflected daughter
+ray brings back, plus $(1-R)$ times the Planck radiance at the local surface temperature. The
+recursion stops after \code{max\_reflections} bounces (the ray then returns zero) or when the
+ray escapes (also zero). There is no Russian roulette: \code{ray\_extinction\_prob} is set to
+0, so \emph{every} path is followed to the full depth.}
+\label{fig:ray}
+\end{figure}
+
+\subsection{Cameras and pixel conventions}
+\label{sec:camera}
+
+\code{raysect\_cameras.py} offers three camera types. All of them share the same conventions:
+lengths in metres in the world frame of the meshes; images indexed \code{[row, column]} with
+\textbf{row 0 at the image top} and column 0 at the left; OpenCV pixel coordinates
+$(u,v) = (\text{column}, \text{row})$ with \emph{integer values at pixel centres}, so pixel
+$(c, r)$ covers $c-\tfrac12 < u < c+\tfrac12$ and $r-\tfrac12 < v < r+\tfrac12$.
+
+\begin{description}[leftmargin=*,style=nextline]
+  \item[\code{pinhole}] --- \code{position}, \code{look\_at}, \code{up}, \code{fov} [deg],
+        \code{pixels} $= (n_x, n_y)$. Implemented as \code{RadianceCamera}, a subclass of
+        raysect's \code{PinholeCamera} that overrides \code{\_generate\_rays} to give every ray
+        \textbf{weight 1}. Raysect's own pinhole weights each ray by the cosine of its angle to
+        the optical axis, which darkens the image towards the edges; a radiometrically
+        calibrated IR camera has no such fall-off, so \irflow{} removes it. Pixel values are
+        therefore radiance, directly.
+  \item[\code{opencv}] --- a calibrated camera: \code{camera\_matrix} (3$\times$3),
+        \code{distortion} (the 5-coefficient model $k_1,k_2,p_1,p_2,k_3$), \code{r\_vector} and
+        \code{t\_vector} (Rodrigues pose), \code{pixels}. The distortion is inverted with
+        \code{cv2.undistortPointsIter} at the \emph{pixel corners}, and the inversion is
+        checked by re-projecting with \code{cv2.projectPoints}: if the round trip is worse than
+        0.01\,pixel anywhere, the config is rejected rather than silently wrong.
+  \item[\code{vectors}] --- any calibration exported as one line of sight per pixel, from an
+        \code{.npz} file with \code{pixel\_origins} and \code{pixel\_directions}, both
+        $(n_y, n_x, 3)$. This is the escape hatch for a calibration that is not an OpenCV model.
+\end{description}
+
+The \code{opencv} and \code{vectors} types both build a \code{LineOfSightCamera}, which is
+\emph{not} raysect's \code{VectorCamera}: raysect's blends between neighbouring pixels' vectors,
+so each pixel samples an area two pixels wide and the edge pixels collapse to a single
+direction. \irflow{}'s version stores the directions through the pixel \emph{corners} and draws
+each ray through a uniformly random point of the pixel by bilinear blending, so a pixel samples
+exactly its own footprint, with weight 1.
+
+\paragraph{The field-of-view trap.} Raysect applies \code{fov} to the \textbf{larger} pixel
+dimension, and the pixels are square. The focal length in pixel units is therefore
+\begin{equation}
+  f = \frac{\max(n_x, n_y)}{2\tan(\mathrm{fov}/2)},
+  \qquad
+  \mathrm{fov}_x = 2\arctan\!\frac{n_x}{2f},
+  \qquad
+  \mathrm{fov}_y = 2\arctan\!\frac{n_y}{2f}.
+\end{equation}
+For a square image the two coincide, which is why the WEST camera (200$\times$200,
+\code{fov} 60\degr) is unambiguous. For a non-square detector it matters a lot, and it is the
+first thing to check when a synthetic image does not frame what you expected. This convention is
+pinned by \code{test\_undistorted\_opencv\_camera\_equals\_pinhole}, which builds the equivalent
+OpenCV camera with exactly this $f$ and requires the two renders to agree to 1\,\%.
+\code{cases/iter\_icrh/optical.py} has ready-made helpers \code{field\_of\_view()} and
+\code{pixel\_of()} that implement it, which is the quickest way to predict where a known point
+will land before paying for a render.
+
+\paragraph{Sampling.} \code{pixel\_samples} rays are launched per pixel, jittered over the pixel
+footprint, and the pixel value is their mean. Antialiasing of geometry finer than a pixel is
+usually what drives this number, not the reflections.
+
+\subsection{Materials}
+\label{sec:materials}
+
+\code{raysect\_materials.py} is where the physics choices live. Every material is opaque and
+two-sided (both faces of a triangle emit and reflect), and every one obeys Kirchhoff's law for
+an opaque body,
+\begin{equation}
+  \varepsilon(\lambda,\theta) = 1 - R(\lambda,\theta),
+  \label{eq:kirchhoff}
+\end{equation}
+which is what guarantees that a closed isothermal enclosure of \emph{any} material looks like a
+black body. That identity is the backbone of every sanity check in this module.
+
+\begin{table}[htbp]
+\centering\small
+\caption{The material library. \code{type} selects the model; the rest are config keys.}
+\label{tab:materials}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{38mm}
+                               >{\raggedright\arraybackslash}p{36mm}X@{}}
+\toprule
+\textbf{Spec} & \textbf{Class} & \textbf{Behaviour} \\
+\midrule
+\code{\{"type": "tungsten"\}} & \code{SpecularSurface} &
+  Smooth metal. Mirror reflection with the exact unpolarised Fresnel reflectance of raysect's
+  tungsten $n,k$ (Raki\'{c} \emph{et al.}\ 1998, room temperature, 206--12\,400\,nm), emission
+  $1-R$ at the same wavelength and angle. \textbf{Not used for WEST} --- see below. \\
+\addlinespace
+\code{"grey"}, \code{"reflection": "specular"} & \code{SpecularSurface} &
+  Grey body, reflectivity $1-\varepsilon$, perfect mirror. One daughter ray per hit, no noise. \\
+\addlinespace
+\code{"grey"}, \code{"reflection": "rough\_specular"}, \code{"lobe\_fwhm": $f$} &
+  \code{RoughSpecularSurface} &
+  Grey body whose reflection is an isotropic Gaussian lobe about the mirror direction, of full
+  width at half maximum $f$ degrees ($\sigma = f/(2\sqrt{2\ln 2})$ in angle). One direction
+  drawn per hit; draws that would pass through the surface are redrawn (up to
+  \code{LOBE\_MAX\_TRIES} = 8, then the mirror direction is used --- only happens at
+  near-grazing incidence). Default \code{lobe\_fwhm} = 8\degr. \\
+\addlinespace
+\code{"grey"}, \code{"reflection": "diffuse"} & \code{Add(Lambert, GreyEmitter)} &
+  Lambertian reflection of reflectivity $1-\varepsilon$ plus grey emission $\varepsilon B$. One
+  random direction over $2\pi$\,sr per hit, so the noisiest option by far. \\
+\addlinespace
+\code{"grey"}, \code{"reflection": "none"} & \code{GreyEmitter} &
+  Emission only; the reflectivity is simply lost. Useful for a controlled numerical experiment,
+  not physical. Also used automatically when $\varepsilon = 1$. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Why the Fresnel \code{tungsten} is not used for WEST.} Three independent reasons,
+all from \code{cases/west/WEST\_IR\_REFERENCE.md}:
+\begin{enumerate}[leftmargin=*]
+  \item A Fresnel model from $n,k$ is valid only for \emph{optically smooth} surfaces. WEST
+        divertor parts have $R_a > 1$\,\um{}; they are not smooth at 4\,\um{}.
+  \item Its band emissivity in 3--5\,\um{} is $\varepsilon \approx 0.026$, four to ten times
+        below \emph{every} published measurement of tungsten-coated plasma-facing components
+        (\S\ref{sec:emissivity}). With reflections on, a 97\,\%-reflective vessel behaves as an
+        integrating sphere and the whole image saturates towards a black body.
+  \item Its emissivity is strongly angle-dependent, so with a fixed-emissivity inversion it put
+        a \textbf{+71\degC error on the upper divertor} --- a surface known to be exactly
+        isothermal at 110.0\degC --- because $\varepsilon(\theta)$ rises above its
+        normal-incidence value at oblique angles.
+\end{enumerate}
+Grey materials remove all three problems, are valid for rough surfaces, and match CEA's own
+practice (they fit a $\cos^n$ emission law with $n = 1.5$ but simulate with $n = 1$, i.e.\
+Lambertian). The Fresnel material is kept in the library because it is the right model for a
+polished mirror or window, and because it is a useful cross-check of the radiometry.
+
+\paragraph{Emissivity versus reflectivity.} For a grey material these are one number, not two:
+$R = 1 - \varepsilon$. Changing \code{emissivity} in a config therefore changes how reflective
+the whole scene is, and the two effects partly cancel (\S\ref{sec:emissivity}). Be explicit
+about this in anything you write: ``we varied the emissivity'' always also means ``we varied the
+reflectivity''.
+
+\subsection{Where the temperature of a hit comes from}
+\label{sec:tsource}
+
+All material types share a \emph{temperature source} object with a single method
+\code{at(intersection) -> float}:
+
+\begin{description}[leftmargin=*,style=nextline]
+  \item[\code{NodeTemperature}] (\code{temperature\_source: "node"}, the default) ---
+        barycentric interpolation of the three node values of the hit triangle, using the
+        $(u,v,w)$ coordinates raysect reports in its \code{MeshIntersection}. This reproduces a
+        linear temperature field exactly inside a triangle, and it is the only correct choice
+        when the thermal model genuinely solves on nodes.
+  \item[\code{CellTemperature}] (\code{temperature\_source: "cell"}) --- one flat value per
+        triangle, indexed by \code{intersection.triangle}. Needs
+        \code{TemperatureField.cell\_temperature}, i.e.\ a per-triangle thermal backend
+        (so far only \code{simple1d}); the backend raises a clear \code{ValueError} otherwise.
+        The values are reindexed to raysect's triangle order by
+        \code{temperature.cell\_temperature[:, non\_degenerate\_cells(mesh)]}.
+  \item[\code{ConstantTemperature}] --- for \code{scene} components.
+\end{description}
+
+The WEST reference case uses \code{"cell"}. The difference is not academic: the peak surface
+temperature is 329.8\degC per triangle against 261.4\degC per node.
+
+\subsection{Radiometry}
+\label{sec:radiometry}
+
+\code{planck.py} is deliberately raysect-free so that a future backend can reuse it. Spectral
+radiance of a black body, with $\lambda$ in nm and $L_\lambda$ in W/(m$^2$\,sr\,nm):
+\begin{equation}
+  L_\lambda(\lambda, T) \;=\; \frac{c_{1L}}{\lambda^{5}}\,
+  \frac{1}{\exp\!\big(c_2/(\lambda T)\big) - 1},
+  \qquad
+  \begin{aligned}
+    c_{1L} &= 2hc^2 = 1.1910\times10^{20}~\text{W\,nm}^4\text{m}^{-2}\text{sr}^{-1},\\
+    c_2 &= hc/k_{\rm B} = 1.4388\times10^{7}~\text{nm\,K}.
+  \end{aligned}
+  \label{eq:planck}
+\end{equation}
+The implementation uses \code{np.expm1} and lets the exponential overflow for very cold
+surfaces, which correctly gives radiance 0.
+
+The camera band $[\lambda_{\min}, \lambda_{\max}]$ is divided into \code{spectral\_bins} bins of
+width $\Delta\lambda$ with centres $\lambda_i$, and the band radiance is the \emph{midpoint
+rule} --- which is exactly how raysect integrates a spectrum, so the forward render and the
+inversion use the identical quadrature:
+\begin{equation}
+  L(T) \;=\; \sum_{i=1}^{N_{\rm bins}} \varepsilon\, L_\lambda(\lambda_i, T)\,\Delta\lambda
+  \qquad [\text{W/(m}^2\text{\,sr)}].
+  \label{eq:band}
+\end{equation}
+
+The \textbf{apparent} (brightness) temperature of a pixel is the $T_{\rm app}$ that solves
+\begin{equation}
+  \varepsilon_{\rm assumed}\sum_i L_\lambda(\lambda_i, T_{\rm app})\,\Delta\lambda
+  \;=\; L_{\rm pixel}.
+  \label{eq:inversion}
+\end{equation}
+It is solved by interpolating $1/T$ against $\log L$ on a 2000-point geometric table from 50\,K
+to $10^5$\,K --- $\log L$ is nearly linear in $1/T$ (Wien), so this is accurate to better than
+$10^{-5}$ relative. Outside that range the result is \code{NaN}, which is why pixels that see
+nothing come back as \code{NaN} rather than 0\,K.
+
+Because the same bins are used both ways, a grey body of emissivity $\varepsilon$ rendered and
+then inverted with \code{assumed\_emissivity} $= \varepsilon$ gives back its true temperature
+exactly. If \code{assumed\_emissivity} is not given, the backend uses the surface material's own
+band emissivity at normal incidence --- which is the natural default for a stand-alone study,
+but \textbf{not} what you want when comparing with WEST (\S\ref{sec:convention}).
+
+\subsection{Reflections, and why \code{max\_reflections} must scale with reflectivity}
+\label{sec:reflections}
+
+\code{max\_reflections} is the number of bounces followed per ray. Internally it sets
+\code{ray\_max\_depth = max\_reflections + 1}, \code{ray\_extinction\_prob = 0} and
+\code{ray\_extinction\_min\_depth = 1}: no Russian roulette, every path followed to the full
+depth, and a ray that is still alive at the maximum depth returns \textbf{zero}. Python's
+recursion limit is raised to $1000 + 4\,n_{\rm refl}$ for the duration of the render, because
+each bounce nests a few Python calls.
+
+Consider a closed isothermal cavity of wall temperature $T_w$ and grey emissivity
+$\varepsilon$. Summing the geometric series of emitted-then-reflected contributions and
+truncating after $N$ bounces gives
+\begin{equation}
+  \boxed{\;L(N) \;=\; \big[\,1 - (1-\varepsilon)^{N+1}\,\big]\, B(T_w)\;}
+  \label{eq:cavity}
+\end{equation}
+where $B(T_w)$ is the band radiance of a black body, Eq.~\eqref{eq:band} with
+$\varepsilon = 1$. The missing fraction is exactly $(1-\varepsilon)^{N+1}$. Requiring a fraction
+$f$ of the converged cavity radiance gives
+\begin{equation}
+  N \;\ge\; \frac{\ln(1-f)}{\ln(1-\varepsilon)} - 1 .
+  \label{eq:nrefl}
+\end{equation}
+Table~\ref{tab:nrefl} is what that costs.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Bounces needed to reach 99\,\% of the closed-cavity radiance, Eq.~\eqref{eq:nrefl},
+and what the default \code{max\_reflections} = 5 actually delivers. The last column converts
+the deficit at $N=5$ into a brightness-temperature error for a 383.15\,K (110\degC) wall at
+4.3\,\um{}, using the Wien relation \eqref{eq:wien}.}
+\label{tab:nrefl}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+$\varepsilon$ & $N$ for 99\,\% & coverage at $N=5$ & reads as & error \\
+\midrule
+0.30 & 12  & 0.918 & 103.1\degC & $-6.9$\degC \\
+0.15 & 28  & 0.623 & \ \ 90.3\degC & $-19.7$\degC \\
+0.12 & 36  & 0.536 & \ \ 87.7\degC & $-22.3$\degC \\
+0.08 & 55  & 0.394 & \ \ 82.6\degC & $-27.4$\degC \\
+0.03 & 151 & 0.167 & \ \ 66.8\degC & $-43.2$\degC \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{This is a live issue in the WEST case.} The reference configuration uses
+$\varepsilon = 0.15$ with \code{max\_reflections} = 5, i.e.\ 62\,\% cavity coverage. That the
+background still reads $\sim$99\degC rather than the 90\degC of Table~\ref{tab:nrefl} tells you
+the WEST enclosure is \emph{not} closed --- 372 of 40\,000 pixels see straight through gaps in
+the component set, and rays escape --- so the truncation error is smaller than the closed-cavity
+bound. But it is not zero, and nobody has measured it. \textbf{Quantifying it is a good early
+task} (\S\ref{sec:tasks}). The ITER case already derives $N$ from $\varepsilon$ with
+Eq.~\eqref{eq:nrefl}; see \code{reflections\_for()} in
+\code{cases/iter\_icrh/smardda\_simple1d\_raysect.py}.
+
+\subsection{Output}
+
+The step result is a \code{CameraImages} dataclass (Figure~\ref{fig:chain}). \irflow{} writes
+it as \code{OpticalModel/images.pvd} plus one \code{images/image\_NNNN.vti} per time. Each pixel
+is one \emph{cell} of the VTK image, carrying \code{radiance} and
+\code{apparent\_temperature}; \code{wavelength\_range} and \code{assumed\_emissivity} go into
+field data so the file is self-describing. The rows are flipped on writing because VTK images
+start at the bottom row --- ParaView then shows the image the right way up. Read it back with
+\code{irflow.io.load\_images(path)}, which restores the row-0-is-top convention.
+
+\subsection{Performance}
+\label{sec:performance}
+
+The materials are written in Python, so every hit costs a Python call
+($\sim$60\,\textmu s per reflection per core). To first order
+\begin{equation}
+  t_{\rm render} \;\propto\; N_t \times n_x n_y \times \texttt{pixel\_samples}
+                  \times (\texttt{max\_reflections}+1)
+  \;+\; n_{\rm proc} \times C_{\rm kd-tree}(n_{\rm triangles}).
+\end{equation}
+Three practical consequences:
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{\code{spectral\_bins} is nearly free.} \irflow{} leaves raysect's
+        \code{spectral\_rays} at its default 1, so a single ray carries the whole spectrum as a
+        NumPy array; adding bins costs array arithmetic, not rays.
+  \item \textbf{\code{processes} must be set.} The default (\code{None}) tells raysect to use
+        \emph{all} CPUs of the machine, which oversubscribes a shared node and will make the
+        user's own desktop unusable on a login node. Set it equal to the job's
+        \code{--cpus-per-task}.
+  \item \textbf{Parallel scaling is poor for a short render on a big mesh}, because every
+        worker process builds its own kd-tree of the full triangle set. On the ITER case
+        (819\,492 triangles) going from 2 to 16 cores cut a 141\,s render to 39\,s --- a factor
+        3.6, not 16 --- and raised memory from a couple of GB to 14.8\,GB peak RSS, at
+        0.86\,GB per worker.
+\end{itemize}
+
+\begin{table}[htbp]
+\centering\small
+\caption{Measured render costs. Everything below is a real run recorded in the project's work
+log; the WEST entries are from \code{cases/west/WEST\_CASE.md}, the ITER one from
+\code{cases/iter\_icrh/optical.py}.}
+\label{tab:perf}
+\begin{tabularx}{\textwidth}{@{}Xrrrrl@{}}
+\toprule
+\textbf{Case} & \textbf{px} & \textbf{samples} & \textbf{refl.} & \textbf{images} &
+\textbf{cost} \\
+\midrule
+WEST first chain, 460k triangles, no scene
+  & 80$\times$80 & 5 & 0 & 21 & 31\,s total chain, 16\,MB RSS \\
+WEST limiter, 659k triangles
+  & 200$\times$200 & 5 & 0 & 21 & 61\,s, 2.7\,GB \\
+WEST reference \code{sn5358\_retracted}, 1.9\,M triangles + 10 scene components
+  & 200$\times$200 & 20 & 5 & 21 & $\approx$11\,min on 16 cores (whole chain) \\
+ITER ICRH, 819k triangles, steady
+  & 1280$\times$1024 & 10 & 5 & 1 & 141\,s on 2 cores; 39\,s on 16 \\
+CEA mousetrap, 132k triangles
+  & 320$\times$256 & -- & -- & 201 & 5.3\,min \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{The complete config, as used for WEST}
+
+\begin{lstlisting}
+MATERIALS = {
+    "w_coated": {"type": "grey", "emissivity": 0.15,
+                 "reflection": "rough_specular", "lobe_fwhm": 8.0},
+    "steel":    {"type": "grey", "emissivity": 0.3,
+                 "reflection": "rough_specular", "lobe_fwhm": 8.0},
+}
+
+CAMERA = {                                  # pinhole, inside the vessel
+    "type": "pinhole",
+    "position": [2.56763, 1.55777, 0.19147],      # R = 3.003 m, Z = 0.192 m, phi = 31.2 deg
+    "look_at":  [2.39198, -0.313289, -0.0884933],
+    "up":       [-0.0397924, -0.144237, 0.988743],
+    "fov":      60.0,                             # deg, larger pixel dimension
+    "pixels":   [200, 200],                       # (nx, ny)
+}
+
+config_optical = {
+    "camera": CAMERA,
+    "materials": MATERIALS,
+    "surface_material": "w_coated",
+    "assumed_emissivity": 1.0,          # WEST convention: brightness temperature
+    "wavelength_range": [4300.0, 4400.0],   # nm, wide-angle tangential view, flat band
+    "pixel_samples": 20,
+    "max_reflections": 5,
+    "spectral_bins": 10,
+    "processes": PROCESSES,             # = the Slurm job's --cpus-per-task
+    "temperature_source": "cell",       # simple1d solves per triangle: keep its peak
+    "scene": [ ... ten machine components at 383.15 K ... ],
+}
+\end{lstlisting}
+
+\subsection{What the tests already pin}
+\label{sec:tests}
+
+\code{tests/test\_optical\_model.py} (789 lines) is the contract. None of it needs an external
+solver. The checks worth knowing before you change anything:
+
+\begin{itemize}[leftmargin=*]
+  \item Planck integrates to Stefan--Boltzmann ($\sigma T^4/\pi$) to $10^{-3}$, and the apparent
+        temperature inverts the band radiance to $10^{-5}$ over 60--50\,000\,K, with \code{NaN}
+        outside.
+  \item A uniform grey plane renders to $\varepsilon \times$ (independently quadratured) band
+        radiance within 1\,\%.
+  \item A linear temperature field is reproduced \emph{inside} triangles, column by column,
+        within 2\,\% --- this fails if the barycentric weights are permuted.
+  \item \code{temperature\_source "cell"} and \code{"node"} agree to $10^{-5}$ on a uniform
+        field, and \code{"cell"} keeps a single hot triangle that \code{"node"} smooths away.
+  \item \textbf{A closed isothermal enclosure renders as a black body within 2\,\%} for Fresnel
+        tungsten (at 300 bounces), and for grey diffuse, specular and rough-specular materials
+        (at 60 bounces). \emph{This tolerance is the loophole through which the bug of
+        \S\ref{sec:bug} escapes.}
+  \item \code{max\_reflections} really is the number of reflections: a grey mirror enclosure
+        gives $[1-(1-\varepsilon)^{N+1}]B$ within 1\,\%, i.e.\ Eq.~\eqref{eq:cavity} is a test.
+  \item A hot object seen in a mirror lands where \code{cv2.projectPoints} says it should, to
+        0.3\,pixel; the \code{opencv} and \code{vectors} cameras agree with the equivalent
+        \code{pinhole} to 1\,\%; the rough-specular lobe has the requested width, never scatters
+        through the surface, and tends to a mirror as it narrows.
+  \item Roughly 25 parametrised config-error cases, so a typo in a case script fails loudly at
+        step construction, not after an hour of rendering.
+\end{itemize}
+
+Run them with \code{python -m pytest} from the repository root. The full suite is 175 tests.
+
+% ===========================================================================
+\section{Comparing properly with Aumeunier's experimental data}
+\label{sec:compare}
+
+This section is a checklist. Every item is something that must be matched \emph{before} a
+number from a synthetic image may be set beside a number from a published experimental image.
+Getting any one of them wrong produces disagreements of tens to hundreds of degrees, and the
+project has already made two of these mistakes and corrected them.
+
+\subsection{The inversion convention --- read this first}
+\label{sec:convention}
+
+\textbf{WEST reports luminance / black-body temperature: the conversion assumes emissivity
+$=1$ and applies no reflection correction.} This is documented in the WEST camera papers, in
+Mitteau (2021), and in a 2020 thesis which states it plainly (``for simplicity, regarding real
+time machine protection in WEST, the temperature data are always processed with
+emissivity $= 1$''). Post-analysis may apply $\varepsilon < 1$, but the published maps and the
+real-time protection system do not.
+
+Therefore, in \irflow{}: \code{"assumed\_emissivity": 1.0}. The synthetic image is then a
+\textbf{brightness temperature} map on the same scale as the published one. It is \emph{not} a
+surface temperature and must never be labelled as one.
+
+It also reinterprets every published temperature scale. In the Wien limit,
+\begin{equation}
+  \frac{1}{T_{\rm true}} \;=\; \frac{1}{T_{\rm measured}} - \frac{\ln(1/\varepsilon)}{C},
+  \qquad C = \frac{hc}{\lambda k_{\rm B}}.
+  \label{eq:wien}
+\end{equation}
+At $\lambda = 4.3$\,\um{}, $C = 3346$\,K. With $\varepsilon = 0.15$:
+
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+image reads & true surface temperature & \\
+\midrule
+\ 84\degC & $\approx 175$\degC & \\
+116\degC & $\approx 226$\degC & \\
+125\degC & $\approx 238$\degC & \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent So an experimental map spanning 84--116\degC corresponds to surfaces at roughly
+175--226\degC. Comparing a simulated \emph{true} temperature against a published
+\emph{brightness} temperature without this step produces errors well over 100\degC, in the
+direction ``the model looks far too hot''. An earlier conclusion in this project that the model
+was ``200$\times$ too hot'' came from exactly that mistake and was wrong.
+
+Two caveats. First, Eq.~\eqref{eq:wien} is monochromatic; the band is not, and the effective
+wavelength of a band drifts with temperature. In the ITER case the exact band inversion and the
+Wien formula differed by 1\,K on hot spots and 4.7\,K on the 110\degC background --- which also
+explains why the 125\degC row above reads 238\degC in the project notes while
+Eq.~\eqref{eq:wien} with $C = 3346$\,K gives 241\degC. Use the exact inversion
+(Eq.~\eqref{eq:inversion}, \code{planck.apparent\_temperature}) for anything quantitative.
+Second, Eq.~\eqref{eq:wien} ignores reflected flux, which \emph{adds} radiance and therefore
+raises the measured temperature --- see \S\ref{sec:enclosure}.
+
+\subsection{The spectral band --- it depends on which view}
+
+\begin{center}\small
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+\textbf{View} & \textbf{Band} \\
+\midrule
+Divertor and antenna \textbf{endoscopes} &
+  InSb, 1.5--5.0\,\um{}, operated at \textbf{3.9\,\um{} $\pm$ 100\,nm} through an internal
+  band-pass filter. \\
+\textbf{Wide-angle tangential view} (the pulse-55210 image) &
+  $\approx$ \textbf{4.3\,\um{}}. Three independent sources agree: EUROfusion slides list ``Wide
+  Angle view (4.3\,\um{})''; Gaspar's 2019 laboratory study measured with a 4.35\,\um{}
+  wide-angle filter; Talatizi simulated at 4.3--4.4\,\um{}. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent The WEST case uses \code{"wavelength\_range": [4300.0, 4400.0]}, flat, because that
+is the view the published pulse-55210 image comes from. Do not use the 3--5\,\um{} default.
+
+\paragraph{One unresolved conflict, worth asking the authors about.} A Ben Yaala figure of this
+\emph{same} view is captioned ``[3300--3400\,nm filter band]''. That is probably a typo for
+4300--4400, but it has not been confirmed. If it is not a typo, $C$ changes from 3346\,K to
+4299\,K and every number in \S\ref{sec:convention} moves.
+
+\paragraph{Hardware vintage.} A new tangential wide-angle system was commissioned in summer
+2024, so pulse 55210 used the older one.
+
+\subsection{Transmission --- do not apply it twice}
+
+WEST calibrates against laboratory black bodies before each campaign, and that calibration
+covers the cameras \emph{and} the optical transmission of the endoscopes, windows and mirrors.
+\textbf{It is already divided out of the reported temperatures.} Applying a transmission factor
+in the synthetic model would double-count it.
+
+For reference only, in case you ever need the numbers for a different purpose: endoscope
+transmission at field centre is $\approx 0.4$ (divertor views) and $\approx 0.3$ (antenna
+views). Nothing was found for the wide-angle view, and \textbf{no filter transmission curve was
+found anywhere} --- which is why the band is treated as flat.
+
+\subsection{Emissivity}
+\label{sec:emissivity}
+
+\begin{table}[htbp]
+\centering\small
+\caption{Measured and assumed emissivities near 4\,\um{}. The ``status'' column is the
+important one: a CEA simulation \emph{input} is not a measurement, and must not be quoted as
+one.}
+\label{tab:emissivity}
+\begin{tabularx}{\textwidth}{@{}lcX@{}}
+\toprule
+\textbf{Material} & \textbf{Value} & \textbf{Status} \\
+\midrule
+W-coated graphite (lower divertor) & \textbf{0.15} &
+  measured, unexposed. After exposure: 0.12 at the outer strike point rising to 0.58 in cold
+  inner areas. Laboratory (12\,\um{} W on graphite, 3.75\,\um{}): 0.147 rising to 0.20 above
+  400\degC. \\
+W-coated CuCrZr (upper divertor, baffle) & 0.1 &
+  \emph{CEA simulation input}; no measurement found. \\
+316L / vessel steel, steel pipes & 0.3 &
+  \emph{CEA simulation input}. The 316L literature value 0.24--0.34 is
+  \emph{total hemispherical}, not a 4\,\um{} value. \\
+Antenna bumpers / limiters (W-coated CFC) & 0.15--0.16 &
+  0.15 is a simulation input; $\approx$0.16 is measured at 4\,\um{} on similar W-coated CFC. \\
+Faraday screen & --- & nothing found. \\
+\midrule
+\multicolumn{3}{@{}p{\textwidth}@{}}{%
+\emph{Temperature dependence} (Ruset, 4.0\,\um{}): W-coated graphite
+0.13 $\rightarrow$ 0.20; bulk W 0.09 $\rightarrow$ 0.12.\newline
+\emph{Temperature dependence} (Aumeunier 2021, bulk W, $R_a$ = 2000\,nm,
+$\sim$4.3\,\um{}): 0.10 at 200\degC, 0.13 at 500\degC, 0.16 at 800\degC.\newline
+\emph{Roughness dependence} (same source, room temperature): $\varepsilon$
+varies by a factor $\sim$4 with surface finish alone.}\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Three warnings go with Table~\ref{tab:emissivity}.
+
+\begin{enumerate}[leftmargin=*]
+  \item \textbf{Every dataset starts at 200\degC.} The WEST background sits at 110\degC. Every
+        emissivity used in this model at background temperature is an \emph{extrapolation}, and
+        that is a real uncertainty, not a detail.
+  \item \textbf{Surface state dominates everything else.} ITER-grade blocks have been measured
+        from 0.05 to 0.85 \emph{within 12\,mm} across an erosion/deposition boundary;
+        strike-point emissivity changes within a few pulses; WEST resets its emissivity values
+        once a year during shutdowns. No published WEST measurement of the effect of
+        \textbf{boronisation} exists, and WEST is boronised regularly.
+  \item \textbf{But the sensitivity is weak once reflections are on.} This was measured.
+        Varying the W-coated emissivity over 0.10 / 0.12 / 0.15 (steel held at 0.3) moved the
+        median brightness temperature only 96.7 / 97.8 / 99.2\degC and the peak
+        128.4 / 135.0 / 141.0\degC, i.e.\ a 50\,\% change in $\varepsilon$ moves the median by
+        2.5\degC. In a near-isothermal enclosure a lower $\varepsilon$ emits less but reflects
+        more, and the two nearly cancel --- the same cavity effect that made
+        $\varepsilon = 0.026$ explode now stabilises the answer. The cancellation fails for
+        \emph{hot spots} (which keep a real dependence) and fails completely with reflections
+        \emph{off}, where $\varepsilon$ sets the apparent temperature directly. Budget your
+        effort accordingly: the emissivity value is not where the remaining error is.
+\end{enumerate}
+
+Keep $\varepsilon = 0.15$ for WEST W-coated surfaces: it is the measured W-\emph{coated} value.
+(Aumeunier's 0.10 is bulk W and is the right choice for ITER monoblocks, which is what
+\code{cases/iter\_icrh/optical.py} uses at 0.12.)
+
+\subsection{The reflection model}
+
+\textbf{The reflection of WEST tungsten is highly specular.} Aumeunier (2021) measured the BRDF
+of bulk tungsten near 4.3\,\um{} at 15\degr, 30\degr, 45\degr{} and 60\degr{} incidence and
+found sharp peaks at the specular angle with a full width at half maximum of order
+\textbf{5--10\degr}, widening with roughness. CEA attribute the upper-divertor features
+\emph{in this very view} to specular reflection.
+
+\begin{itemize}[leftmargin=*]
+  \item \code{"reflection": "rough\_specular"} with \code{"lobe\_fwhm": 8.0} is the right tool
+        and is what the WEST case uses. 8\degr{} is the \emph{midpoint of the measured range},
+        i.e.\ a modelling input; there is no WEST-specific lobe measurement.
+  \item \code{"specular"} (a perfect mirror) is a fair approximation given how narrow the lobe
+        is, and it is what the case used before the rough-specular material existed. It
+        over-sharpens reflected features.
+  \item \code{"diffuse"} is wrong for this surface. It is kept because CEA publish a diffuse
+        variant as the other extreme of their comparison, and because a heavily eroded or
+        deposited surface would approach it.
+\end{itemize}
+
+On emission, by contrast, Lambertian is right: no $\varepsilon(\theta)$ table for W at 4\,\um{}
+is public; Ruset found no significant influence of viewing angle between 0\degr{} and 55\degr{}
+(and a $\sim$22\,\% drop at 85\degr); Ben Yaala fitted a $\cos^n$ law with $n = 1.5$ on
+lower-divertor W-coated graphite but \textbf{used $n = 1$ in the simulation}. A grey material is
+a Lambertian emitter, so \irflow{}'s choice matches CEA practice.
+
+\subsection{Closing the enclosure}
+\label{sec:enclosure}
+
+Aumeunier (2021) gives measured-versus-true temperature curves for $\varepsilon = 0.05\dots0.7$
+with the reflected-flux fraction on a second axis, for two surroundings. For cold black
+surroundings ($T_{\rm wall} = 0$\,K, $\varepsilon_{\rm wall} = 1$) the measured temperature is
+always \emph{below} the true one, strongly so at low $\varepsilon$ --- the pure $\varepsilon=1$
+under-reading of \S\ref{sec:convention}. For warm reflective surroundings
+($T_{\rm wall} = 473$\,K, $\varepsilon_{\rm wall} = 0.3$) the measured temperature has a
+\textbf{floor} set by reflected wall radiation, and at low true temperature the reflected flux
+is $\sim$100\,\% of the signal.
+
+For a machine near coolant temperature with $\varepsilon \approx 0.1$--0.15, therefore,
+\textbf{most of what the camera sees is reflected}. That is why the experimental images are
+covered in reflection annotations, and why a synthetic image with reflections disabled cannot
+reproduce them.
+
+Practical consequence for the ray tracer: \textbf{out-of-view geometry must be in the
+\code{scene}}, or rays bouncing off the visible surfaces escape into the cold void and the image
+is biased cold. The scale of that bias is not subtle. In the ITER case, which has a bare
+35\degr{} sector and no surrounding geometry, 98.1\,\% of reflected rays escape at the first
+bounce, and a closed enclosure at the same temperature would have raised the background reading
+from 307.9\,K to 383.1\,K --- a \textbf{+75\,K} bias. The WEST case includes ten machine
+components, some deliberately outside the field of view, for exactly this reason.
+
+\subsection{The camera}
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{The camera must be inside the vessel.} The WEST camera parameters originally
+        came from a ParaView camera dialog with its Position at $R = 5.29$\,m, while the vessel
+        spans $R \le 3.41$\,m. ParaView is a renderer and ignores the wall; a ray tracer does
+        not. The symptom was spectacular and instructive: the image maximum was 454.8\degC while
+        the surface reached 720\degC, and that maximum was \emph{identical} with the vacuum
+        vessel, the LFS protection or the nearest antenna removed, because from outside the
+        camera saw the antennas' outboard side while the wetted faces pointed inboard. The
+        camera is now slid 2.95\,m along its own axis to $R = 3.003$\,m, $Z = 0.192$\,m,
+        $\varphi = 31.2$\degr, keeping the same aim point.
+  \item \textbf{The camera is reconstructed, not calibrated.} A real comparison needs a real
+        calibration. \irflow{} supports it (\code{opencv} and \code{vectors} camera types), but
+        nobody has supplied one. When one arrives, there is an \textbf{open question} to settle
+        first: Calcam's pixel-centre convention versus \irflow{}'s. \irflow{} puts integer
+        pixel coordinates at pixel centres, OpenCV-style; check what the calibration file means
+        before trusting a one-pixel offset.
+  \item \textbf{Angular resolution.} One pixel of the 200$\times$200 / 60\degr{} WEST camera is
+        0.3\degr; at 5.5\,m that is $\sim$29\,mm, wider than the strike-point band. A feature
+        thinner than a pixel is averaged down, and its peak value jitters from run to run.
+\end{itemize}
+
+\subsection{What, exactly, to compare against}
+
+The reference is \textbf{Aumeunier \emph{et al.}, Nuclear Materials and Energy \textbf{26}
+(2021) 100879} (open access) \cite{aumeunier2021}. Its Figure~5 shows WEST pulse
+\textbf{\#55210} three times side by side:
+
+\begin{enumerate}[leftmargin=*]
+  \item the \textbf{experimental} IR image, apparent-temperature scale \textbf{80--125\degC};
+  \item an ANSYS-SPEOS synthetic image with a \textbf{highly specular} reflectance model fitted
+        to laboratory measurement, scale \textbf{55--165\degC};
+  \item an ANSYS-SPEOS synthetic image with a \textbf{diffuse} reflectance model, same scale.
+\end{enumerate}
+
+Annotated features are labelled \code{r1}\dots\code{r7} (reflections) and \code{e2}\dots\code{e4}
+(emission / hot spots), plus ``hot pipes'', ``Glow Electrode'', ``ICRH antenna'', ``Bumper'',
+``HFS IVP'' and ``Complex Heat Pattern''. Another figure of the same pulse elsewhere uses an
+\textbf{84--116\degC} scale: the colour bar is a display choice, not the data range.
+
+\textbf{Calibrate your expectations with this fact: CEA's own synthetic images span a wider
+range (55--165\degC) than the experiment (80--125\degC).} A synthetic image that is not a
+pixel-perfect match to the experimental dynamic range is normal, and ``pixel-perfect'' is not
+the bar. What \emph{is} the bar is reproducing the labelled features --- which reflections
+appear where, and which hot structures are emission rather than reflection.
+
+\subsection{Where \irflow{} stands today}
+
+With the configuration of \S\ref{sec:optical} (grey $\varepsilon = 0.15$, specular reflection,
+4.3--4.4\,\um{}, \code{assumed\_emissivity} 1.0, camera inside the vessel, out-of-view geometry
+in the scene) the WEST \code{sn5358\_retracted} case gives, at $t = 5$\,s
+\cite[\S8]{westref}:
+
+\begin{center}\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+median brightness temperature & \textbf{99.2}\degC \\
+5--95\,\% & 90.0 -- 103.8\degC \\
+maximum & 141.0\degC \\
+pixels inside the experimental 84--116\degC band & \textbf{97.0\,\%} \\
+pixels inside 80--125\degC & 97.9\,\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Untuned: no parameter was fitted to the experiment. For comparison, the earlier setup
+(Fresnel tungsten $\varepsilon = 0.026$, flat 3--5\,\um{}, inversion with $\varepsilon = 0.0263$,
+reflections off) gave 48--266\degC with only 53\,\% of pixels in band.
+
+\paragraph{A discrepancy you should know about.} The numbers above are from
+\code{WEST\_IR\_REFERENCE.md} \S8, which lists a configuration with \code{"reflection":
+"specular"} (perfect mirror) and \code{pixel\_samples} 10. The driver that is actually in the
+repository, \code{riptrace\_simple1d\_raysect.py}, uses \code{rough\_specular} with
+\code{lobe\_fwhm} 8\degr{} and \code{pixel\_samples} 20, and the run record for \emph{that}
+configuration (\code{WEST\_CASE.md} \S7.3, and \code{numbers.json} in the report package) gives
+median \textbf{98.9}\degC, 5--95\,\% \textbf{92.5--103.0}\degC, maximum \textbf{170.9}\degC and
+\textbf{98.5\,\%} in band, from 39\,628 of 40\,000 pixels with signal. The two agree on the
+median to 0.3\degC but differ substantially on the maximum. \textbf{Resolve which number belongs
+to which configuration before quoting either one} --- this is a loose end, not a settled result.
+
+\paragraph{And an honest reading of the 97--98\,\%.} The model produces physically sensible
+brightness temperatures in the right range \emph{by construction rather than by tuning}. It is
+\textbf{not} a validation. The plasma scenario is shot 53585 at 8\,s, not pulse 55210 (whose
+equilibrium and conducted SOL power were unavailable); the 1\,MW into the SOL is the riptrace
+study's value, not a measurement for either shot; and the agreement is dominated by the large
+near-isothermal background rather than by the hot features. A genuine validation needs the
+equilibrium and conducted SOL power of a pulse with a matching IR image.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\textwidth]{fig_west_synthetic_ir.png}
+\caption{The current result: the synthetic WEST IR image at $t = 5$\,s, plotted on the
+experimental 84--116\degC colour scale. 200$\times$200 pixels, brightness temperature
+(\code{assumed\_emissivity} = 1.0), 4300--4400\,nm. White = above scale, dark blue = below. The
+strike line on the lower divertor is the bright arc at bottom right; the dark blue regions at
+left are pixels looking through genuine gaps in the component set --- missing geometry, not
+physics. The visible speckle is Monte Carlo noise from the reflection lobe, one sampled
+direction per hit.}
+\label{fig:ir}
+\end{figure}
+
+\subsection{The checklist, in one table}
+
+\begin{table}[htbp]
+\centering\small
+\caption{What must be matched before a synthetic number may be compared with a published one.}
+\label{tab:checklist}
+\begin{tabularx}{\textwidth}{@{}lXl@{}}
+\toprule
+\textbf{Item} & \textbf{Requirement} & \textbf{Status} \\
+\midrule
+Inversion convention & \code{assumed\_emissivity} = 1.0; call the result a
+  \emph{brightness} temperature & done \\
+Spectral band & 4300--4400\,nm for the wide-angle view (3.9\,\um{} $\pm$ 100\,nm for
+  endoscopes) & done; caption conflict open \\
+Transmission & do \emph{not} apply any; WEST divides it out & done \\
+Emissivity & 0.15 W-coated, 0.3 steel; extrapolated below 200\degC & done, weak sensitivity \\
+Reflection model & \code{rough\_specular}, \code{lobe\_fwhm} 5--10\degr & done; 8\degr{} is a
+  modelling input \\
+Enclosure & out-of-view geometry in \code{scene}; enough \code{max\_reflections} & partly
+  (see \S\ref{sec:reflections}) \\
+Camera position & inside the vessel & done \\
+Camera calibration & a real calibration, \code{opencv}/\code{vectors} & \textbf{not done} \\
+Scenario & equilibrium and $P_{\rm SOL}$ of the compared pulse & \textbf{not done} \\
+Detector response & filter curve, instrument function & \textbf{not done} \\
+Per-region materials & divertor / baffle / antenna emissivities & \textbf{not supported} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ===========================================================================
+\section{Known limitations and open problems}
+\label{sec:limits}
+
+This doubles as a menu of possible work. Items are roughly in order of how much they currently
+cost the result.
+
+\subsection{A known, unfixed bug: radiance leaks at grazing incidence}
+\label{sec:bug}
+
+\textbf{Symptom.} An isothermal closed scene must, by Kirchhoff's law
+\eqref{eq:kirchhoff}, render to exactly its own temperature in the limit of many bounces.
+It does not. Held isothermal at 383.15\,K, the ITER enclosure shell plateaus
+\textbf{$\approx$4.6\,K below} the wall temperature at $\varepsilon = 0.12$ and
+\textbf{$\approx$16\,K below} at $\varepsilon = 0.03$, \emph{however large}
+\code{max\_reflections} is made. \textbf{More bounces do not help.}
+
+\textbf{Characterisation.} The deficit fits a radiance loss of $\approx$1.2\,\% per bounce
+\emph{on top of} the physical absorption: 1.11 / 1.27 / 1.29\,\% measured at
+$\varepsilon$ = 0.12 / 0.05 / 0.03. A bare smooth sphere leaks much less ($\approx$1.6\,K) than
+the faceted shell ($\approx$4.6\,K), which points at \textbf{rays lost at grazing incidence on
+flat facets}. It is a property of the \irflow{} raysect backend, not of any particular case; the
+symptom is localised to the specular path, \code{SpecularSurface.evaluate\_surface} in
+\code{src/irflow/backends/optical/raysect\_materials.py}.
+
+Modelling the loss as a per-bounce factor $(1-\delta)$ with $\delta \approx 0.012$ gives a
+converged cavity radiance $\varepsilon/(1-(1-\varepsilon)(1-\delta))$ instead of 1, i.e.\
+$\approx$3.5\,K low at $\varepsilon = 0.12$ and $\approx$15\,K low at $\varepsilon = 0.03$ ---
+close to, and slightly below, what is measured, so the simple per-bounce model is roughly but
+not exactly right.
+
+\textbf{Why it has not been caught.} The test
+\code{test\_closed\_\allowbreak isothermal\_\allowbreak enclosure\_\allowbreak
+looks\_\allowbreak like\_a\_\allowbreak black\_body}
+uses \code{rtol=0.02} on radiance. At 900\,K in a 3--5\,\um{} band, 2\,\% of
+radiance is $(T/C)\times 0.02 \approx 4.5$\,K, so the test tolerance comfortably admits the
+bug.
+
+\textbf{Why it matters.} It is negligible beside everything else at WEST's
+$\varepsilon = 0.15$ and the current \code{max\_reflections} = 5, but it grows with both
+reflectivity and bounce count, exactly the regime a more careful enclosure model will move
+into.
+
+\textbf{Why it is a good first task.} It is well characterised, reproducible, isolated to one
+method, and has a test-shaped answer. A suggested line of attack:
+\begin{enumerate}[leftmargin=*]
+  \item Write the smallest reproducer: a closed grey enclosure, isothermal, rendered at
+        increasing $N$, plotting the brightness-temperature deficit against $N$. Confirm the
+        plateau.
+  \item Repeat with a smooth sphere and with an icosphere of increasing facet count. If the
+        deficit scales with facet count, the mechanism is geometric.
+  \item Sweep the incidence angle on a single flat facet and compare energy in versus energy
+        out. Watch \code{inside\_point} / \code{outside\_point} --- those are the offset start
+        points raysect supplies for the daughter ray, and \code{SpecularSurface} picks between
+        them on the sign of $\cos\theta$. At grazing incidence an offset along the normal can
+        place the start point on the wrong side of a neighbouring facet.
+  \item Check \code{RoughSpecularSurface.outgoing\_direction} separately: it falls back to the
+        mirror direction after \code{LOBE\_MAX\_TRIES} = 8 failed draws, which biases
+        near-grazing hits. (This cannot explain the pure-\code{specular} case, so it is a second,
+        independent effect.)
+  \item Whatever the fix, tighten the enclosure test so the bug cannot come back.
+\end{enumerate}
+
+\subsection{Radiometry and instrument}
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{No detector response, filter transmission or instrument function.} The band is
+        flat and the detector ideal. No WEST filter curve was found; if one can be obtained, a
+        spectral weight per bin is a small change to \code{planck.py} and the backend.
+  \item \textbf{No background radiation.} Escaping rays return exactly zero. Everything outside
+        the meshed geometry is a cold black void.
+\end{itemize}
+
+\subsection{Material physics}
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{No $\varepsilon(\theta)$ data at the working wavelength.} Ruset: flat from
+        0\degr{} to 55\degr, $-22$\,\% at 85\degr. Ben Yaala: $\cos^n$ with $n = 1.5$ fitted but
+        $n = 1$ used in CEA's simulation. A grey Lambertian emitter therefore matches CEA
+        practice; a $\cos^n$ emitter would be a defensible refinement but would also diverge
+        from the comparison target.
+  \item \textbf{No emissivity data below 200\degC}, and \textbf{no boronisation measurements}.
+        The WEST background at 110\degC is extrapolated.
+  \item \textbf{No temperature dependence of $\varepsilon$ in the model at all.} The grey value
+        is constant, although the data show it rising by $\sim$50\,\% from 200 to 800\degC.
+  \item \textbf{Fresnel $n,k$ is the wrong model for these surfaces} (\S\ref{sec:materials}),
+        and no usable mid-IR $n,k$ for W was found --- only $n = 2.4$, $k = 2.9$ at 0.65\,\um{}.
+        The route to a temperature-dependent optical model would be a Drude model fed with
+        temperature-dependent resistivity.
+  \item \textbf{Per-region materials on the thermal-model surface are not supported.} There are
+        no region tags in \code{TemperatureField}, so the whole traced surface takes one
+        material: WEST uses $\varepsilon = 0.15$ everywhere instead of 0.15 / 0.10 / 0.15 for
+        divertor / baffle and upper divertor / antennas. \code{scene} components \emph{do} get
+        their own materials. Adding region tags is an architectural change --- ask before doing
+        it.
+  \item \textbf{\code{scene} components have constant temperature only}, and must not overlap
+        the thermal-model surface.
+\end{itemize}
+
+\subsection{Sampling and resolution}
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Diffuse reflections of small hot spots are noisy}, with relative noise about
+        $1/\sqrt{p\,\texttt{pixel\_samples}}$ for a hot object covering a fraction $p$ of the
+        hemisphere. The rough-specular lobe spreads its single sampled direction over
+        $\sim$(8\degr)$^2$ instead of $2\pi$\,sr, which is why it needs far fewer rays --- but
+        it is still one random draw per hit, and the speckle in Figure~\ref{fig:ir} is exactly
+        that.
+  \item \textbf{Sub-pixel hot structures are averaged down and jitter.} On the ITER case the hot
+        spot reading moved $\pm$13\,K between otherwise identical runs, because its
+        $>$50\,\%-of-peak band is 150\,cm$^2$ of thin ledges whose hottest cells are
+        $\sim$1.3\,mm across. No camera placement fixes that; only more pixels and more samples
+        do. The same applies to the WEST strike line, which is narrower than a pixel.
+  \item \textbf{There is no importance sampling of hot surfaces.} A small, very hot object is
+        found only by chance.
+\end{itemize}
+
+\subsection{Upstream, but it lands on your desk}
+
+\begin{itemize}[leftmargin=*]
+  \item The WEST plasma scenario does not match the pulse whose image is being compared
+        against, and the 1\,MW SOL power is the tracing study's assumption.
+  \item The 60\,mm antenna retraction is a \emph{geometric correction}, and two CAD models of
+        the same antenna disagree by $\sim$3\,mm in how far they reach into the plasma --- worth
+        roughly a factor 2 in antenna load. Resolve before quoting antenna numbers.
+  \item \code{simple1d} neglects lateral conduction and uses constant properties. A 3D solver on
+        the same heat flux would be the check, but the OpenFOAM backend's coded plasma boundary
+        condition is $O(N_{\rm faces} \times N_{\rm FLT})$ per time step and will not survive a
+        1.9\,M-triangle surface without rework.
+\end{itemize}
+
+% ===========================================================================
+\section{Getting started}
+\label{sec:start}
+
+\subsection{Environment}
+
+\begin{lstlisting}[style=shell]
+git clone <irflow repo>  &&  cd irflow
+python -m venv .venv  &&  source .venv/bin/activate     # Python >= 3.10
+pip install -e ".[test]"
+pip install "raysect==0.9.1" "opencv-python-headless<5" pyvista
+python -m pytest                                        # 175 tests must pass
+\end{lstlisting}
+
+Two version constraints that will waste your afternoon if you ignore them:
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{raysect 0.9.1, not 0.8.1.} The 0.8.1 wheels are built against NumPy 1.x and fail
+        on import under NumPy 2 with ``numpy.dtype size changed \dots{} Expected 96 from C
+        header, got 88''. 0.9.1 has NumPy-2 wheels, keeps the barycentric
+        \code{MeshIntersection} API \irflow{} relies on, and passes all 175 tests.
+  \item \textbf{\code{opencv-python-headless<5}.} OpenCV 5 removed
+        \code{cv2.undistortPointsIter}, which \code{raysect\_cameras.py} calls. Only the
+        \code{opencv} and \code{vectors} cameras need it, but the module imports \code{cv2}
+        unconditionally, so everything breaks.
+\end{itemize}
+
+On the ITER SDCC cluster the environment already exists: the venv
+\code{/home/ITER/brankm/work/workpython} (Python 3.11.5, NumPy 2.2.5, SciPy 1.13, pyvista
+0.49.2 with VTK 9.7.2, raysect 0.9.1, \code{riptrace} and \code{io\_utils} editable,
+\irflow{} editable). It is read-only from the automated tooling; \code{pip install} from a plain
+terminal.
+
+Linting and typing: \code{ruff check --select E,F,W,I src tests cases} (plain
+\code{ruff check} skips line length) and \code{mypy}. The project style is PEP 8 at 100
+characters, type hints on all functions, pytest with fixtures in \code{tests/conftest.py}.
+
+\subsection{Running the WEST chain}
+
+Everything goes through \code{cases/west/run\_chain.slm}, which exports
+\code{OMP\_NUM\_THREADS} from \code{SLURM\_CPUS\_PER\_TASK}, redirects \code{XDG\_CACHE\_HOME}
+and \code{MPLCONFIGDIR} to scratch, and \code{srun}s the given Python script.
+
+\begin{lstlisting}[style=shell]
+# Step 3 only (thermal + optical); the heat flux map already exists on scratch
+sbatch --chdir=/home/ITER/brankm/work/irflow \
+       --output=/scratch/users/$USER/irflow_west/logs/%x-%j.out \
+       --job-name=west_chain --partition=sirius --cpus-per-task=16 --mem=250G \
+       --time=04:00:00 \
+       cases/west/run_chain.slm cases/west/riptrace_simple1d_raysect.py \
+       --equilibrium sn5358_retracted
+\end{lstlisting}
+
+About 11 minutes. Output lands in
+
+\begin{quote}\small
+\code{/scratch/users/brankm/irflow\_studies/}\\
+\code{\ \ \ \ WEST\_sn5358\_retracted\_ir\_images/}
+\end{quote}
+
+\noindent with \code{ThermalModel/temperature.pvd} (21 times) and
+\code{OpticalModel/images.pvd} (21 images).
+\textbf{Keep \code{PROCESSES} in the driver equal to \code{--cpus-per-task}.}
+
+For a fast optical-only iteration, skip the thermal model entirely: point an
+\code{OpticalModel} at an existing \code{temperature.pvd} with \code{input\_data=}, drop the
+image to 64$\times$64 with \code{pixel\_samples} 4, and render a single time step. That turns a
+10-minute loop into seconds.
+
+\subsection{Rules of this cluster}
+
+\begin{itemize}[leftmargin=*]
+  \item The login node is shared and each user has a hard 4-core / 64\,GB quota, shared with
+        their own desktop session. \textbf{Never run a render on the login node with more than
+        1--2 processes}, and set \code{OMP\_NUM\_THREADS=2}.
+  \item Use Slurm for anything real. Partitions: \code{all} (default), \code{all\_debug} (max
+        3 nodes, 60 min --- use it for smoke tests), and the dedicated \code{rigel} (28 cores,
+        125\,GB), \code{sun} (36, 188\,GB), \code{sirius} (36, 503\,GB), \code{vega} (56,
+        503\,GB), each with a \code{\_debug} variant. Always set \code{--time} and a partition.
+        A job on \code{all} can land anywhere, so do not ask for more than 28 cores or
+        $\sim$125\,GB there.
+  \item Run every Slurm command on its own line --- a piped or prefixed Slurm command runs in a
+        sandbox that cannot resolve the Slurm controller.
+  \item Work and write on \code{/scratch/users/<user>} (flash-backed, purged after 60 days
+        without access). Copy anything worth keeping to \code{/work/projects/} before the purge.
+        Never write outputs into the repository or into \code{\$HOME}.
+  \item ParaView, for figures: use \code{ParaView/6.0.1-foss-2025b} (5.12.0 segfaults in
+        \code{SaveScreenshot} under software rendering); call \code{pvpython} directly rather
+        than through \code{srun} (it is MPI-linked and aborts in \code{MPI\_Init}); unset the
+        inherited \code{LD\_PRELOAD=libvglfaker.so} and \code{DISPLAY} and set
+        \code{LIBGL\_ALWAYS\_SOFTWARE=1}.
+\end{itemize}
+
+\subsection{Suggested first tasks, in increasing difficulty}
+\label{sec:tasks}
+
+\begin{enumerate}[leftmargin=*,itemsep=4pt]
+  \item \textbf{Reproduce and understand the reference image.} Re-render
+        \code{sn5358\_retracted}, load \code{OpticalModel/images.pvd} with
+        \code{irflow.io.load\_images}, and recompute the statistics of \S\ref{sec:compare}
+        yourself. Then, on the \emph{isothermal} parts of the image (the upper divertor and the
+        scene components, all exactly at 383.15\,K), check Eq.~\eqref{eq:wien} numerically: what
+        $\varepsilon$ would you infer from the brightness temperature, and how much of the
+        difference is reflected flux? This teaches you the whole radiometry in an afternoon and
+        costs nothing new.
+
+  \item \textbf{Settle the \code{max\_reflections} question} (\S\ref{sec:reflections}). Render
+        the same case at $N = 0, 1, 2, 5, 10, 20, 28$ and plot the median and the in-band
+        fraction against $N$. Compare with Eq.~\eqref{eq:cavity} and with
+        \code{reflections\_for()} in the ITER driver. Report the converged value and the cost.
+        Also resolve the \code{specular} / \code{rough\_specular} number discrepancy flagged in
+        \S\ref{sec:compare}.
+
+  \item \textbf{Find and fix the grazing-incidence radiance leak} (\S\ref{sec:bug}). The
+        recommended first \emph{real} task: well characterised, reproducible, and it ends in a
+        test.
+
+  \item \textbf{Per-region materials.} Give \code{TemperatureField} optional region tags and let
+        \code{OpticalModel} map region $\rightarrow$ material, so the divertor, the baffle and
+        the antennas can carry 0.15 / 0.10 / 0.15 instead of one value. The tags already exist
+        upstream in the merged heat-flux map; the ITER case has \code{body\_id}. This is an
+        architectural change to a data contract --- \textbf{agree the design before coding it}.
+
+  \item \textbf{A measured reflection model.} Replace the Gaussian lobe with a BRDF read from
+        measurement (or at least a microfacet model with a roughness parameter), and run the
+        specular / rough / diffuse comparison on the WEST view the way CEA do. This is where the
+        model could start reproducing the labelled reflection features \code{r1}\dots\code{r7}
+        rather than merely getting the background right.
+
+  \item \textbf{A real camera calibration.} When one arrives, wire it in through the
+        \code{opencv} or \code{vectors} camera and settle the Calcam pixel-centre convention
+        question. Until then every image is from a reconstructed viewpoint and should be
+        labelled as such.
+\end{enumerate}
+
+\subsection{What to read, in order}
+
+\begin{enumerate}[leftmargin=*]
+  \item \code{cases/west/WEST\_IR\_REFERENCE.md} --- the physics source for everything in
+        \S\ref{sec:compare}. One hour, and it is the single most valuable document in the
+        repository.
+  \item \code{cases/west/WEST\_CASE.md} --- the case as set up, every parameter, every trap.
+  \item \code{src/irflow/backends/optical/raysect.py} and \code{raysect\_materials.py} --- the
+        code, with their module docstrings.
+  \item \code{tests/test\_optical\_model.py} --- the contract.
+  \item \code{cases/iter\_icrh/optical.py} --- a second worked example, unusually well
+        documented, which applied the same reference data to a different machine. Its module
+        docstring is a model of how to record a modelling decision.
+  \item \code{CLAUDE.md} at the repository root --- project-wide status, known issues and the
+        dated work log.
+\end{enumerate}
+
+% ===========================================================================
+\section*{A note on these references}
+\addcontentsline{toc}{section}{A note on these references}
+
+The bibliography below is reconstructed from the project's own reference notes. Where those
+notes record only an author and a year, \textbf{the missing bibliographic details are marked as
+such rather than guessed}. Verify any entry so marked before putting it in a publication. No
+citation here has been invented.
+
+\begin{thebibliography}{99}
+
+\bibitem{aumeunier2021}
+M.-H.~Aumeunier \emph{et al.},
+\newblock \emph{Nuclear Materials and Energy} \textbf{26} (2021) 100879. Open access.
+\newblock The reference for the WEST pulse-55210 comparison (experimental image beside specular
+and diffuse synthetic ones), the measured bulk-tungsten BRDF near 4.3\,\um{}, the
+emissivity-versus-roughness and emissivity-versus-temperature data, and the
+measured-versus-true temperature curves with the reflected-flux fraction.
+\newblock \emph{Article title not recorded in the project sources.}
+
+\bibitem{ruset}
+Ruset \emph{et al.},
+\newblock Emissivity of tungsten coatings on carbon, 400--1200\degC, measured near 4.0\,\um{};
+also the source for the angular dependence (no significant influence from 0\degr{} to 55\degr,
+$\approx$22\,\% drop at 85\degr).
+\newblock \emph{Journal, volume, year and page not recorded in the project sources.}
+
+\bibitem{benyaala}
+Ben Yaala \emph{et al.},
+\newblock \emph{Review of Scientific Instruments} (2021).
+\newblock The $\cos^n$ emission fit ($n = 1.5$ fitted on lower-divertor W-coated graphite,
+$n = 1$ used in the simulation), and the figure of the WEST wide-angle view whose
+``3300--3400\,nm'' caption conflicts with the 4.3\,\um{} band.
+\newblock \emph{Volume and page not recorded in the project sources.}
+
+\bibitem{rakic}
+A.~D.~Raki\'{c}, A.~B.~Djuri\v{s}i\'{c}, J.~M.~Elazar and M.~L.~Majewski,
+\newblock ``Optical properties of metallic films for vertical-cavity optoelectronic devices'',
+\newblock \emph{Applied Optics} \textbf{37} (1998) 5271--5283.
+\newblock \href{http://dx.doi.org/10.1364/AO.37.005271}{doi:10.1364/AO.37.005271}.
+\newblock The source of the tungsten $n,k$ data (206.6--12\,400\,nm, room temperature) used by
+raysect's Fresnel \code{tungsten} material; this citation is recorded verbatim in raysect's own
+\code{tungsten.json}.
+
+\bibitem{raysect}
+The Raysect project, \url{https://www.raysect.org}, source at
+\url{https://github.com/raysect/source}.
+\newblock Version 0.9.1 is the one \irflow{} is used with. Version 0.8.1 is pinned in older
+notes and does not work with NumPy 2.
+
+\bibitem{eich}
+T.~Eich \emph{et al.}, the divertor heat-flux profile model (an exponential convolved with a
+Gaussian spreading factor $S$) used by riptrace as ``the Eich profile'', with
+$\lambda_q = 4$\,mm and $S = 1.5$\,mm for WEST.
+\newblock \emph{The project sources name the profile but record no citation. The standard
+references are usually given as Eich \emph{et al.}, Phys.\ Rev.\ Lett.\ 107 (2011) 215001 and
+Nucl.\ Fusion 53 (2013) 093031 --- verify before quoting.}
+
+\bibitem{gaspar}
+Gaspar, 2019 laboratory study of the WEST wide-angle view, measured with a 4.35\,\um{} filter.
+\newblock \emph{Full bibliographic details not recorded in the project sources.}
+
+\bibitem{talatizi}
+Talatizi, simulations of the WEST wide-angle tangential view at 4.3--4.4\,\um{}.
+\newblock \emph{Full bibliographic details not recorded in the project sources.}
+
+\bibitem{mitteau}
+Mitteau (2021), on the WEST real-time radiance-to-temperature conversion assuming black-body
+surfaces.
+\newblock \emph{Full bibliographic details not recorded in the project sources.}
+
+\bibitem{cheng}
+Cheng \emph{et al.}, \emph{Journal of the Optical Society of America B} (1987).
+\newblock Named in the project sources as the route to a temperature-dependent Drude model of
+tungsten fed with resistivity.
+\newblock \emph{Volume and page not recorded in the project sources.}
+
+\bibitem{ewavs}
+Kocan, Aumeunier \emph{et al.}, \emph{Fusion Engineering and Design} \textbf{215} (2025).
+\newblock The ITER Equatorial Wide Angle Viewing System (E-WAVS); cited here only because
+\code{cases/iter\_icrh/optical.py} models its narrow heating-antenna view.
+\newblock \emph{Article title and page not recorded in the project sources.}
+
+\bibitem{westref}
+\emph{WEST infrared diagnostic: reference data for synthetic IR modelling},
+\code{cases/west/WEST\_IR\_REFERENCE.md} in this repository, collected 21 November 2026.
+\newblock The internal source for \S\ref{sec:compare} of this document, with its own inline
+sourcing.
+
+\bibitem{westcase}
+\emph{WEST case --- synthetic IR image of the divertor and antennas},
+\code{cases/west/WEST\_CASE.md} in this repository.
+\newblock Every parameter of the case, the results, and the traps found on the way.
+
+\end{thebibliography}
+
+\end{document}

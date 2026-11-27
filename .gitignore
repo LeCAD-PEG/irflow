@@ -23,3 +23,11 @@ case.foam
 
 # Large case data (meshes, equilibria) is kept out of git
 cases/*/data/
+
+# LaTeX build artefacts
+*.aux
+*.out
+*.toc
+*.synctex.gz
+*.fls
+*.fdb_latexmk
